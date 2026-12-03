@@ -27,7 +27,8 @@ class PolymetisTests(unittest.TestCase):
         self.end = 40
         self.cancel_calls = 0
         self.cancel_event = Event()
-        self.stall = False
+        self.tracking_error = 0.0
+        self.cancel_on_upload = False
         self.server = grpc.server(ThreadPoolExecutor(max_workers=2))
         methods = {
             "GetRobotClientMetadata": (self.metadata, messages.Empty, messages.RobotClientMetadata),
@@ -83,7 +84,7 @@ class PolymetisTests(unittest.TestCase):
         self.end = -1
         if self.cancel_event.is_set():
             raise AssertionError("Client should never upload an already cancelled trajectory")
-        if self.stall == "cancel":
+        if self.cancel_on_upload:
             self.cancel_event.set()
             return self.episode(None, context)
         # The NUC warms up a copy of the archived module before installing it.
@@ -98,8 +99,8 @@ class PolymetisTests(unittest.TestCase):
         for tick in range(len(planned) + 200):
             index = min(tick, len(planned) - 1)
             q, dq = planned[index], velocities[index]
-            if self.stall and tick == 6:
-                q = q + 0.1
+            if tick == 6:
+                q = q + self.tracking_error
             state = {"joint_positions": self.torch.tensor(q, dtype=self.torch.float32),
                      "joint_velocities": self.torch.tensor(dq, dtype=self.torch.float32)}
             policy(state)
@@ -124,13 +125,18 @@ class PolymetisTests(unittest.TestCase):
         np.testing.assert_array_equal(self.position, second["joint_positions_rad"][-1])
 
     def test_embedded_tracking_failure_stops_the_episode(self):
-        self.stall = True
+        self.tracking_error = 0.11
         with self.assertRaisesRegex(RuntimeError, "ended the policy before"):
             self.arm.follow_trajectory(self.trajectories, timeout_s=2.0)
         self.assertEqual(self.end, 47)
 
+    def test_motion_continues_with_error_inside_the_relaxed_limit(self):
+        self.tracking_error = 0.075
+        self.arm.follow_trajectory(self.trajectories, timeout_s=2.0)
+        np.testing.assert_array_equal(self.position, self.trajectory["joint_positions_rad"][-1])
+
     def test_cancellation_terminates_only_the_uploaded_episode(self):
-        self.stall = "cancel"
+        self.cancel_on_upload = True
         with self.assertRaises(TrajectoryCancelled):
             self.arm.follow_trajectory(self.trajectories, timeout_s=2.0, cancel_event=self.cancel_event)
         self.assertEqual(self.cancel_calls, 1)
