@@ -1,4 +1,4 @@
-"""Concrete DROID, Polymetis and ZED adapters, separate from reset orchestration.
+"""Concrete DROID and ZED adapters, separate from reset orchestration.
 
 Importing these modules does not connect hardware.
 """

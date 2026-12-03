@@ -1,8 +1,7 @@
 """Existing DROID hardware backend, independent of experiment entry points.
 
 Connections and controller initialization are explicit. DROID provides arm
-feedback, gripper commands and standalone joint endpoints. Scene resets use
-the Polymetis controller for timed arm trajectories.
+feedback, gripper commands, standalone endpoints and continuous joint targets.
 """
 
 from dataclasses import dataclass
@@ -18,10 +17,19 @@ LOG = logging.getLogger(__name__)
 MIN_FINGERTIP_BASE_Z_M = -0.038  # 2 mm above the table at base Z = -0.040 m.
 FLANGE_TO_CLOSED_FINGERTIP_M = 0.178
 GRIPPER_SETTLE_S = 2.5
+DROID_SETPOINT_PERIOD_S = 1 / 15
+TRACKING_ERROR_RAD = 0.1
+ENDPOINT_ERROR_RAD = 0.1
+SETTLE_VELOCITY_RAD_S = 0.02
+TRAJECTORY_RPC_TIMEOUT_S = 2.0
 
 
 class IKUnreachableError(RuntimeError):
     """The solver returned no feasible joint configuration for this target."""
+
+
+class TrajectoryCancelled(InterruptedError):
+    """Cancellation stopped continuous DROID joint commands."""
 
 
 @dataclass
@@ -65,7 +73,7 @@ class DroidRobot:
     def _relaunch_controllers(self, timeout_s: float = 30.0, poll_interval_s: float = 0.5) -> None:
         """Initialize using existing DROID RPCs, with one bounded gripper recovery.
 
-        Polymetis can swallow the gripper metadata RPC error and return a
+        The gripper client can swallow the metadata RPC error and return a
         half-built GripperInterface. Retry transient attachment failures. If
         gripper metadata remains unavailable for five seconds, relaunch the
         existing controllers once within this initialization call. No server
@@ -152,11 +160,12 @@ class DroidRobot:
                 raise TimeoutError(f"DROID startup did not become ready within {timeout_s:g} s. {detail}") from last_error
             time.sleep(min(poll_interval_s, remaining))
 
-    def read_state(self) -> RobotState:
+    def read_state(self, *, rpc_timeout_s=None) -> RobotState:
         # Adjacent orchestration calls can fall within one server update. Allow
         # a brief wait for a new sample; never reuse a frozen sample for motion.
+        rpc_options = {} if rpc_timeout_s is None else {"timeout": rpc_timeout_s}
         for attempt in range(4):
-            state, stamp = self._client.get_robot_state()
+            state, stamp = self._client.get_robot_state(**rpc_options)
             timestamp = float(stamp["robot_timestamp_seconds"]) + float(stamp["robot_timestamp_nanos"]) / 1e9
             if self._last_stamp is None or timestamp > self._last_stamp:
                 break
@@ -326,12 +335,94 @@ class DroidRobot:
         joints = self.joint_target_for_pose(target)
         return self.command_joints(joints, blocking=blocking)
 
-    def command_joints(self, joints, blocking=True):
+    def command_joints(self, joints, blocking=True, *, rpc_timeout_s=None):
         """Send a taught seven-joint endpoint through DROID's joint API."""
         joints = np.asarray(joints, dtype=float)
         if joints.shape != (7,) or not np.isfinite(joints).all():
             raise ValueError("Expected seven finite joint angles in radians")
-        return self._client.update_joints(joints.tolist(), False, blocking)
+        rpc_options = {} if rpc_timeout_s is None else {"timeout": rpc_timeout_s}
+        return self._client.update_joints(joints.tolist(), False, blocking, **rpc_options)
+
+    def follow_trajectory(self, trajectories, *, timeout_s, cancel_event=None) -> RobotState:
+        """Send 15 Hz targets to DROID's continuous controller and check final arrival."""
+        positions = []
+        for trajectory in trajectories:
+            times = np.asarray(trajectory["time_s"], dtype=float)
+            samples = np.asarray(trajectory["joint_positions_rad"], dtype=float)
+            if (times.ndim != 1 or len(times) == 0 or samples.shape != (len(times), 7)
+                    or not np.isfinite(samples).all()
+                    or not np.allclose(times, np.arange(len(times)) * DROID_SETPOINT_PERIOD_S,
+                                       rtol=0, atol=1e-8)):
+                raise ValueError("DROID playback requires finite seven-joint targets at 15 Hz")
+            if positions and not np.allclose(positions[-1][-1], samples[0], rtol=0, atol=1e-5):
+                raise ValueError("Adjacent trajectories must meet at the same joints")
+            if not positions or len(samples) > 1:
+                positions.append(samples[1:] if positions else samples)
+        if not positions:
+            raise ValueError("DROID playback requires at least one trajectory")
+        targets = np.concatenate(positions)
+        duration = (len(targets) - 1) * DROID_SETPOINT_PERIOD_S
+        if not np.isfinite(timeout_s) or timeout_s <= duration + 0.2:
+            raise ValueError("Motion timeout must allow playback and final settling")
+        if cancel_event is not None and cancel_event.is_set():
+            raise TrajectoryCancelled("Cancellation requested before DROID playback")
+
+        feedback = self.read_state(rpc_timeout_s=min(TRAJECTORY_RPC_TIMEOUT_S, timeout_s))
+        if (np.max(np.abs(feedback.joints - targets[0])) > ENDPOINT_ERROR_RAD
+                or np.max(np.abs(feedback.joint_velocities)) > SETTLE_VELOCITY_RAD_S):
+            raise RuntimeError("Arm is not at rest at the start of the planned trajectory")
+        if len(targets) == 1:
+            return feedback
+
+        deadline = time.monotonic() + timeout_s
+        next_target_at = time.monotonic() + DROID_SETPOINT_PERIOD_S
+        sent = False
+        try:
+            for index in range(1, len(targets)):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TrajectoryCancelled("Cancellation requested during DROID playback")
+                if next_target_at >= deadline:
+                    raise TimeoutError("DROID trajectory exceeded the motion timeout")
+                if sent:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("DROID trajectory exceeded the motion timeout")
+                    feedback = self.read_state(rpc_timeout_s=min(TRAJECTORY_RPC_TIMEOUT_S, remaining))
+                    error = np.max(np.abs(feedback.joints - targets[index - 1]))
+                    if error > TRACKING_ERROR_RAD:
+                        raise RuntimeError(f"DROID trajectory tracking error reached {error:.4f} rad")
+                delay = max(0.0, next_target_at - time.monotonic())
+                if cancel_event is None:
+                    time.sleep(delay)
+                elif cancel_event.wait(delay):
+                    raise TrajectoryCancelled("Cancellation requested during DROID playback")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("DROID trajectory exceeded the motion timeout")
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TrajectoryCancelled("Cancellation requested during DROID playback")
+                sent = True
+                next_target_at = time.monotonic() + DROID_SETPOINT_PERIOD_S
+                self.command_joints(targets[index], blocking=False,
+                                    rpc_timeout_s=min(TRAJECTORY_RPC_TIMEOUT_S, remaining))
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("DROID trajectory exceeded the motion timeout")
+            feedback = self.wait_until_stopped(timeout_s=remaining, check_command_status=False,
+                                               cancel_event=cancel_event)
+            error = np.max(np.abs(feedback.joints - targets[-1]))
+            if error > ENDPOINT_ERROR_RAD:
+                raise RuntimeError(f"DROID stopped {error:.4f} rad from the trajectory endpoint")
+            return feedback
+        except (Exception, KeyboardInterrupt):
+            if sent:
+                try:
+                    feedback = self.read_state(rpc_timeout_s=TRAJECTORY_RPC_TIMEOUT_S)
+                    self.command_joints(feedback.joints, blocking=False, rpc_timeout_s=TRAJECTORY_RPC_TIMEOUT_S)
+                except Exception:
+                    LOG.warning("Could not request a DROID arm hold after interrupted playback", exc_info=True)
+            raise
 
     def open_gripper(self) -> None:
         """Command fully open, then allow 2.5 seconds for physical movement."""
@@ -354,9 +445,9 @@ class DroidRobot:
         return position
 
     def wait_until_stopped(self, *, timeout_s: float = 60.0,
-                           velocity_threshold_rad_s: float = 0.02,
+                           velocity_threshold_rad_s: float = SETTLE_VELOCITY_RAD_S,
                            settle_s: float = 0.2,
-                           check_command_status: bool = True) -> RobotState:
+                           check_command_status: bool = True, cancel_event=None) -> RobotState:
         """Wait for sustained low measured joint velocities, without endpoint gating.
 
         For standalone endpoint moves, optionally also check DROID's legacy
@@ -366,8 +457,10 @@ class DroidRobot:
                 or min(timeout_s, velocity_threshold_rad_s, settle_s) <= 0):
             raise ValueError("Motion wait parameters must be positive")
         deadline, quiet_since = time.monotonic() + timeout_s, None
-        while time.monotonic() < deadline:
-            state = self.read_state()
+        while (remaining := deadline - time.monotonic()) > 0:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TrajectoryCancelled("Cancellation requested while waiting for DROID to stop")
+            state = self.read_state(rpc_timeout_s=min(TRAJECTORY_RPC_TIMEOUT_S, remaining))
             if np.max(np.abs(state.joint_velocities)) <= velocity_threshold_rad_s:
                 quiet_since = time.monotonic() if quiet_since is None else quiet_since
                 if time.monotonic() - quiet_since >= settle_s:

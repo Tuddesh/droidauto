@@ -89,7 +89,7 @@ def main():
                         help="Supply example object coordinates; buffer is detected or loaded from calibration")
     inputs.add_argument("--detect-objects", action="store_true",
                         help="Detect configured objects and use the example buffer target; --execute enables movement")
-    parser.add_argument("--execute", action="store_true", help="Plan with cuRobo and execute through Polymetis")
+    parser.add_argument("--execute", action="store_true", help="Plan with cuRobo and execute through DROID")
     parser.add_argument("--offline", action="store_true",
                         help="Generate a timed cuRobo plan from a recorded scene and start_joints_rad")
     parser.add_argument("--aux-camera-calibration", type=Path,

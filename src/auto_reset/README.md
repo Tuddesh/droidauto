@@ -48,10 +48,11 @@ configured lift clearance. cuRobo plans a timed, collision-checked trajectory
 for every arm leg. If one fails, the manager can try the next grasp before
 moving. The payload is included between the grasp and release.
 
-DroidAuto uploads each full joint trajectory to Polymetis for 1 kHz playback.
-The arm settles at the end of each leg before proceeding. DROID gripper actions
-use normalized 0/1. Cancellation terminates the arm episode without opening
-the gripper. Playback details are in [DROID integration](../../docs/DROID_SERVER.md).
+DroidAuto sends consecutive 15 Hz joint targets through DROID's continuous
+mode. It checks that the arm has settled before a scan or gripper action.
+DROID gripper actions use normalized 0/1. Cancellation stops new targets
+and requests a hold when feedback is available. Playback details are in
+[DROID integration](../../docs/DROID_SERVER.md).
 
 ## Supplied observations and verification
 

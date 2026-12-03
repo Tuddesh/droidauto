@@ -11,6 +11,12 @@ This repository implements **scene resetting only** on DROID:
 - Delegate robot control to the DROID server and image localization to the
   supplied localization service/tools.
 
+Run DroidAuto in the existing repository `.conda` environment on the control
+PC. Route arm and gripper commands through DROID's ZeroRPC API. Keep changes in
+this repository. Use cuRobo's collision-checked path with continuous DROID
+joint targets at 15 Hz. Advance targets on the playback clock and check settling
+at motion boundaries before camera or gripper actions.
+
 VLA inference, training, hosting, deployment, policy rollouts and evaluation
 orchestration are outside the implementation scope. Do not make architectural
 choices for those systems. An external caller can request a reset; its other

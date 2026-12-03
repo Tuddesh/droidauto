@@ -13,8 +13,6 @@ dependencies:
   - pip
   - pip:
       - zerorpc==0.6.3
-      - grpcio>=1.48,<2
-      - protobuf>=4.21,<7
       - --extra-index-url https://download.pytorch.org/whl/cu130
       - torch==2.14.1+cu130
       - warp-lang==1.18.0

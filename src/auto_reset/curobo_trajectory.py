@@ -12,13 +12,13 @@ import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
 from scene.transforms import pose_error, transform
-from .hardware.polymetis import CONTROLLER_HZ
+from .hardware.droid import DROID_SETPOINT_PERIOD_S
 
 
 JOINT_NAMES = tuple(f"panda_joint{i}" for i in range(1, 8))
 PAYLOAD_LINK = "attached_object"
 TOOL_LINK = "droid_tool"
-SAMPLE_PERIOD_S = 1 / CONTROLLER_HZ
+SAMPLE_PERIOD_S = 0.001
 CARTESIAN_PATH_TOLERANCE = (0.005, 0.03)
 
 
@@ -325,18 +325,31 @@ class CuroboTrajectoryPlanner:
                     (values < bounds[0] - 1e-3).any() or (values > bounds[1] + 1e-3).any()):
                 raise TrajectoryUnreachable(f"Timed trajectory exceeds joint {field} limits")
 
-        fk = self.validate_samples(positions)
+        self.validate_samples(positions)
         if not torch.allclose(positions[0], state.position[0], atol=1e-5, rtol=0):
             raise TrajectoryUnreachable("Timed trajectory does not start at the supplied joints")
         if goal_joints is not None and not torch.allclose(positions[-1], goal_state.position[0], atol=1e-4, rtol=0):
             raise TrajectoryUnreachable("Timed trajectory misses the joint goal")
+
+        # Round the duration up to a DROID tick and preserve both endpoints.
+        intervals = math.ceil(duration / DROID_SETPOINT_PERIOD_S)
+        replay_times = np.arange(intervals + 1) * DROID_SETPOINT_PERIOD_S
+        reference_times = np.linspace(0.0, duration, intervals + 1)
+        targets = np.column_stack([np.interp(reference_times, times, joint) for joint in positions.cpu().numpy().T])
+        target_positions = self.device.to_device(targets)
+        # DROID can move directly between setpoints. Check those joint-space
+        # chords at the original planning resolution for the same scene.
+        substeps = math.ceil(DROID_SETPOINT_PERIOD_S / SAMPLE_PERIOD_S)
+        fractions = self.device.to_device(np.arange(substeps) / substeps).reshape(1, -1, 1)
+        sweep = target_positions[:-1, None, :] + target_positions.diff(dim=0)[:, None, :] * fractions
+        sweep = torch.cat((sweep.reshape(-1, len(JOINT_NAMES)), target_positions[-1:]))
+        fk = self.validate_samples(sweep)
         if goal_pose is not None:
             distance, angle = pose_error(self.tool_pose(positions[-1].cpu().numpy()), transform(goal_pose))
             if (distance > self.options["position_tolerance_m"] or angle > self.options["orientation_tolerance_rad"]):
                 raise TrajectoryUnreachable("Timed trajectory misses the flange goal")
             if linear:
-                # Check the swept flange against the Cartesian corridor even
-                # when the joint-space fallback found the solution.
+                # Check the swept flange of the actual DROID targets against the approach corridor.
                 tool = fk.tool_poses.get_link_pose(self.options["tool_frame"])
                 xyz = tool.position.reshape(-1, 3).cpu().numpy()
                 orientation = Rotation.from_quat(tool.quaternion.reshape(-1, 4).cpu().numpy(), scalar_first=True)
@@ -347,7 +360,7 @@ class CuroboTrajectoryPlanner:
                 if length_sq > 1e-12:
                     fraction = np.clip((xyz - start_xyz) @ direction / length_sq, 0, 1)
                 else:
-                    progress = np.linspace(0, 1, len(positions))
+                    progress = np.linspace(0, 1, len(sweep))
                     fraction = np.r_[progress, (progress[:-1] + progress[1:]) / 2]
                 deviation = np.linalg.norm(xyz - start_xyz - fraction[:, None] * direction, axis=1)
                 intended = Slerp([0, 1], Rotation.from_matrix([start_pose[:3, :3], goal_pose[:3, :3]]))(fraction)
@@ -355,8 +368,11 @@ class CuroboTrajectoryPlanner:
                 if (max(deviation) > CARTESIAN_PATH_TOLERANCE[0]
                         or max(rotation_error) > CARTESIAN_PATH_TOLERANCE[1]):
                     raise TrajectoryUnreachable("Timed trajectory leaves the straight Cartesian approach corridor")
-        return {"time_s": times.tolist(), "joint_positions_rad": positions.cpu().tolist(),
-                "joint_velocities_rad_s": samples.velocity.reshape(-1, 7).cpu().tolist()}
+        velocities = np.column_stack([
+            np.interp(reference_times, times, joint) for joint in samples.velocity.reshape(-1, 7).cpu().numpy().T
+        ]) * (duration / replay_times[-1])
+        return {"time_s": replay_times.tolist(), "joint_positions_rad": targets.tolist(),
+                "joint_velocities_rad_s": velocities.tolist()}
 
     def validate_samples(self, positions):
         """Check joint bounds and collision constraints at samples and their midpoints."""

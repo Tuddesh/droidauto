@@ -13,13 +13,56 @@ import numpy as np
 
 from auto_reset.__main__ import main
 from auto_reset.curobo_trajectory import TrajectoryUnreachable
-from auto_reset.hardware.droid import DroidRobot
+from auto_reset.hardware.droid import DROID_SETPOINT_PERIOD_S, DroidRobot, TrajectoryCancelled
 from auto_reset.io import StationConfig
 from auto_reset.manager import ResetManager
 from auto_reset.planner import ResetPlanner
 
 
 class TimedResetTests(unittest.TestCase):
+    def test_continuous_droid_playback_advances_on_the_clock(self):
+        clock = [0.0]
+        commands = []
+        client = Mock()
+        robot = DroidRobot(client=client)
+        first = np.zeros(7)
+        middle = np.full(7, 0.02)
+        last = np.full(7, 0.04)
+        at_start = SimpleNamespace(joints=first, joint_velocities=np.zeros(7))
+        moving = SimpleNamespace(joints=first, joint_velocities=np.full(7, 0.3))
+        at_end = SimpleNamespace(joints=last, joint_velocities=np.zeros(7))
+        robot.read_state = Mock(side_effect=[at_start, moving])
+        robot.wait_until_stopped = Mock(return_value=at_end)
+        trajectories = [
+            {"time_s": [0.0, DROID_SETPOINT_PERIOD_S], "joint_positions_rad": [a, b]}
+            for a, b in ((first, middle), (middle, last))
+        ]
+
+        def wait(seconds):
+            clock[0] += seconds
+
+        def update_joints(joints, velocity, blocking, **_):
+            self.assertFalse(velocity)
+            self.assertFalse(blocking)
+            robot.wait_until_stopped.assert_not_called()
+            commands.append((clock[0], joints))
+            clock[0] += 0.005
+
+        client.update_joints.side_effect = update_joints
+        with (patch("auto_reset.hardware.droid.time.monotonic", lambda: clock[0]),
+              patch("auto_reset.hardware.droid.time.sleep", wait)):
+            self.assertIs(robot.follow_trajectory(trajectories, timeout_s=2.0), at_end)
+        np.testing.assert_allclose([stamp for stamp, _ in commands], [1 / 15, 2 / 15])
+        np.testing.assert_array_equal([joints for _, joints in commands], [middle, last])
+        robot.wait_until_stopped.assert_called_once()
+
+    def test_cancelled_playback_sends_no_trajectory_targets(self):
+        robot = DroidRobot(client=Mock())
+        trajectory = {"time_s": [0.0], "joint_positions_rad": [np.zeros(7)]}
+        with self.assertRaises(TrajectoryCancelled):
+            robot.follow_trajectory([trajectory], timeout_s=2.0, cancel_event=Mock(is_set=lambda: True))
+        robot._client.update_joints.assert_not_called()
+
     def test_scan_settling_uses_joint_motion_when_torque_status_is_false(self):
         clock = [0.0]
         robot = DroidRobot(client=Mock())
@@ -41,6 +84,7 @@ class TimedResetTests(unittest.TestCase):
         robot = Mock()
         joints = np.asarray(station.data["reset"]["home_joints_rad"])
         robot.read_state.return_value = SimpleNamespace(joints=joints, tool_pose=np.eye(4))
+        robot.follow_trajectory.return_value = robot.read_state.return_value
         buffer = station.make_buffer()
         buffer.update_pose(np.eye(4), "base", 0.0)
         manager = ResetManager(buffer=buffer, robot=robot, planner=station.make_planner(),
@@ -64,16 +108,14 @@ class TimedResetTests(unittest.TestCase):
             return {"cube-7": {"pose": cube.pose.tolist()}}
 
         with (patch("auto_reset.manager.CuroboTrajectoryPlanner") as backend,
-              patch("auto_reset.manager.PolymetisArm") as arm,
               patch.object(manager, "observe", side_effect=observe),
               patch.object(manager, "plan", side_effect=[closeup, transfer]) as plan,
               redirect_stdout(io.StringIO())):
             backend.return_value.plan_segment.return_value = trajectory
             manager.reset(target)
         self.assertTrue(manager.state["success"])
-        self.assertEqual([call.args[0] for call in arm.return_value.follow_trajectory.call_args_list],
+        self.assertEqual([call.args[0] for call in robot.follow_trajectory.call_args_list],
                          [[trajectory], [trajectory], [trajectory, trajectory]])
-        arm.return_value.close.assert_called_once()
         self.assertEqual([call.kwargs["rescan_objects"] for call in plan.call_args_list], [True, False])
         robot.command_joints.assert_not_called()
 
@@ -83,7 +125,7 @@ class TimedResetTests(unittest.TestCase):
         actions = [{"type": "close_gripper", "name": "close_gripper"},
                    {"type": "move", "name": "legacy", "joints": [0.0] * 7}]
         with self.assertRaisesRegex(RuntimeError, "timed cuRobo trajectory"):
-            manager._execute(actions, arm=Mock())
+            manager._execute(actions, require_trajectory=True)
         robot.close_gripper.assert_not_called()
         robot.command_joints.assert_not_called()
 

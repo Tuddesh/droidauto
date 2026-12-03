@@ -7,12 +7,11 @@ DroidAuto client on the control PC
     ├── ZED camera acquisition
     ├── scene/reset framework
     ├── cuRobo motion planning on the local CUDA GPU
-    ├── ZeroRPC → DROID server on NUC → controller startup, state and gripper
-    └── gRPC → Polymetis on NUC → timed Franka arm motion
+    └── ZeroRPC → DROID server on NUC → startup, state, arm motion and gripper
 ```
 
-DroidAuto uses the existing ZeroRPC and Polymetis services from the project's
-Conda environment. Camera images are acquired locally on the control PC,
+DroidAuto uses DROID's ZeroRPC API from the existing repository `.conda`
+environment. Camera images are acquired locally on the control PC,
 independently of robot-state RPCs.
 
 The lab configuration uses these addresses:
@@ -21,7 +20,6 @@ The lab configuration uses these addresses:
 | --- | --- |
 | Control PC | `192.168.88.13` |
 | NUC DROID service | `tcp://192.168.88.12:4242` |
-| NUC Polymetis arm service | `192.168.88.12:50051` |
 | Franka controller | `192.168.88.11` |
 
 The station example selects wrist camera serial `14301071`. Network/camera
@@ -80,7 +78,7 @@ The cube grasp center is separately configured 167 mm along flange +Z; it is
 The target is `panda_link8`, the same flange frame DROID reports. The stock
 Panda Hand geometry is excluded because the actual gripper is a Robotiq.
 Both blocking and nonblocking `command_pose()` solve locally and send only
-`update_joints`; no DROID Cartesian or Polymetis IK endpoint is called.
+`update_joints`.
 
 The station's `ik` configuration names the CUDA device, solve tolerances,
 number of seeds and joint bounds. The example bounds reproduce the audited
@@ -97,14 +95,14 @@ before sending its commands. The transfer starts from fresh feedback after the
 close-up. A saved buffer calibration is required before homing. Use the station's
 `ik.auxiliary_camera_centers_m` map or pass `--aux-camera-calibration PATH`.
 
-`PolymetisArm` uploads the full position and velocity reference in one
-`SetController` call per uninterrupted motion. Adjacent moves share the
-same episode until a scan or gripper action. The policy tracks those samples at 1 kHz
-using the station's joint PD gains. It finishes after settling at the target
-or terminates on excessive tracking error. DroidAuto observes the episode
-and verifies joint state before a gripper action. Cancellation requests
-termination of the reset's active episode. If connectivity drops, the
-finite policy continues on the controller until arrival or a tracking fault.
+cuRobo checks the dense plan and the joint-space paths between successive
+15 Hz targets. Adjacent moves share a continuous stream up to the next
+camera scan or gripper action. Each command calls `update_joints` with
+`blocking=False`, and targets advance on the playback clock. DroidAuto
+monitors tracking during playback and checks settling and arrival after the
+last target. Cancellation stops new targets and requests a hold at the
+measured joints when feedback is available. If connectivity drops, DROID
+can continue tracking the last target it received.
 
 ## Current integration limitations
 
