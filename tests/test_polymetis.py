@@ -29,6 +29,7 @@ class PolymetisTests(unittest.TestCase):
         self.cancel_event = Event()
         self.tracking_error = 0.0
         self.final_error = 0.0
+        self.post_completion_error = 0.0
         self.cancel_on_upload = False
         self.server = grpc.server(ThreadPoolExecutor(max_workers=2))
         methods = {
@@ -67,7 +68,10 @@ class PolymetisTests(unittest.TestCase):
                                                  default_Kq=[40] * 7, default_Kqd=[4] * 7)
 
     def feedback(self, request, context):
-        state = self.messages.RobotState(joint_positions=self.position, joint_velocities=np.zeros(7))
+        position = self.position
+        if self.archive and self.end >= 0:
+            position = position + self.post_completion_error
+        state = self.messages.RobotState(joint_positions=position, joint_velocities=np.zeros(7))
         state.timestamp.FromNanoseconds(time.time_ns())
         return state
 
@@ -138,14 +142,14 @@ class PolymetisTests(unittest.TestCase):
         self.arm.follow_trajectory(self.trajectories, timeout_s=2.0)
         np.testing.assert_array_equal(self.position, self.trajectory["joint_positions_rad"][-1])
 
-    def test_arrival_accepts_a_settled_004_rad_offset(self):
-        self.final_error = 0.04
+    def test_arrival_accepts_a_settled_008_rad_offset(self):
+        self.final_error = 0.08
         self.arm.follow_trajectory(self.trajectories, timeout_s=3.0)
-        np.testing.assert_allclose(self.position, self.trajectory["joint_positions_rad"][-1] + 0.04)
+        np.testing.assert_allclose(self.position, self.trajectory["joint_positions_rad"][-1] + 0.08)
 
-    def test_arrival_rejects_a_settled_006_rad_offset(self):
-        self.final_error = 0.06
-        with self.assertRaisesRegex(RuntimeError, r"ended before the arm settled.*0\.0600 rad"):
+    def test_arrival_rejects_a_measured_011_rad_offset(self):
+        self.post_completion_error = 0.11
+        with self.assertRaisesRegex(RuntimeError, r"ended before the arm settled.*0\.1100 rad"):
             self.arm.follow_trajectory(self.trajectories, timeout_s=3.0)
 
     def test_cancellation_terminates_only_the_uploaded_episode(self):
