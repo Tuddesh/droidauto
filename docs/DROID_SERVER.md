@@ -106,7 +106,13 @@ comparing the tool pose to the requested endpoint. Gripper methods call
 
 ## Current integration limitations
 
-- IK checks endpoint feasibility and arm self-collision. There is no table,
+- IK checks endpoint feasibility and arm self-collision. Set
+  `ik.auxiliary_camera_centers_m` to a map of auxiliary camera names to
+  measured robot-base `[x, y, z]` in metres. Each center adds a fixed
+  200 mm diameter obstacle to endpoint IK. Use
+  `scripts/calibrate_aux_cameras.py --config CONFIG --apply` to capture a
+  stationary ChArUco board and review the centers before applying them.
+  There is no table,
   buffer or Robotiq collision model, and no continuous-path collision check.
 - Some server motion paths suppress controller exceptions. A completed RPC
   alone is not an independently measured placement result.

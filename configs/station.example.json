@@ -12,6 +12,7 @@
     "position_tolerance_m": 0.001,
     "orientation_tolerance_rad": 0.01,
     "joint_limits_source": "DROID config/panda/franka_hardware.yaml; joint_pos margin matches its safety controller",
+    "auxiliary_camera_centers_m": {},
     "joint_lower_rad": [
       -2.8,
       -1.66,

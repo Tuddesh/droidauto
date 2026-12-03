@@ -293,9 +293,24 @@ class DroidRobot:
             bounds.position[1].copy_(torch.minimum(bounds.position[1], configured[1]))
             if torch.any(bounds.position[0] >= bounds.position[1]).item():
                 raise ValueError("Configured IK bounds do not overlap the robot model")
+            scene = None
+            camera_centers = options.get("auxiliary_camera_centers_m", {})
+            if not isinstance(camera_centers, dict):
+                raise ValueError("ik.auxiliary_camera_centers_m must map camera names to base-frame XYZ")
+            if camera_centers:
+                from curobo.scene import Scene, Sphere
+
+                meshes = []
+                for name, xyz in camera_centers.items():
+                    center = np.asarray(xyz, dtype=float)
+                    if center.shape != (3,) or not np.isfinite(center).all() or not np.any(center):
+                        raise ValueError(f"Auxiliary camera {name} needs a measured, nonzero base-frame XYZ in metres")
+                    # The pinned world collision loader consumes meshes, not raw spheres.
+                    meshes.append(Sphere(name=name, radius=0.100, pose=[*center.tolist(), 1, 0, 0, 0]).get_mesh())
+                scene = Scene(mesh=meshes)
             config = InverseKinematicsCfg.create(
                 robot=model, device_cfg=DeviceCfg(device=device, dtype=torch.float32),
-                num_seeds=seeds, self_collision_check=True,
+                num_seeds=seeds, self_collision_check=True, scene_model=scene,
                 position_tolerance=options["position_tolerance_m"],
                 orientation_tolerance=options["orientation_tolerance_rad"],
                 use_cuda_graph=options.get("use_cuda_graph", False),
