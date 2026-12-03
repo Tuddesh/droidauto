@@ -1,4 +1,4 @@
-"""Wide-field rectified ZED images (1280 x 720 at 15 FPS on ZED Mini)."""
+"""Rectified ZED images with wide-field HD720 capture by default."""
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -25,16 +25,18 @@ class CameraFrame:
 class ZedWristCamera:
     """One SDK session per station lifetime; captures reuse the open camera."""
 
-    def __init__(self, serial: str, view: str = "left", auto_exposure_roi=None):
+    def __init__(self, serial: str, view: str = "left", auto_exposure_roi=None, *, resolution="HD720"):
         if view not in ("left", "right", "stereo"):
             raise ValueError("view must be left, right or stereo")
         self.serial, self.view = str(serial), view
+        self.resolution = resolution
         self._camera = None
         self.auto_exposure_roi = auto_exposure_roi
         self._needs_exposure_settle = True
         self._exposure_settling = None
         self._exposure_frames = {}
         self.aruco_detector = None
+        self.exposure_score = None
         self.exposure_directory = None
         self._exposure_search = None
 
@@ -49,7 +51,7 @@ class ZedWristCamera:
         camera = sl.Camera()
         params = sl.InitParameters()
         params.set_from_serial_number(int(self.serial))
-        params.camera_resolution = sl.RESOLUTION.HD720
+        params.camera_resolution = getattr(sl.RESOLUTION, self.resolution)
         params.camera_fps = 15
         params.depth_mode = sl.DEPTH_MODE.NONE
         params.camera_image_flip = sl.FLIP_MODE.OFF
@@ -100,6 +102,7 @@ class ZedWristCamera:
         edge sharpness and white clipping rank candidates; unrelated highlights
         never set the exposure. SDK shutter units approximate relative EV steps
         at a fixed frame rate. Limits can truncate the requested -3..+3 range.
+        A caller can supply a per-frame target score to prioritize a usable fit.
         """
         views = ("left", "right") if self.view == "stereo" else (self.view,)
         if not self._needs_exposure_settle:
@@ -149,13 +152,25 @@ class ZedWristCamera:
             if status != sl.ERROR_CODE.SUCCESS:
                 raise RuntimeError(f"Cannot lock ZED {name.lower()}: {status}")
 
-        candidates, exposures = [], set()
+        bracket = [(ev, int(np.clip(round(baseline_exposure * 2.0**ev), 1, 100)), baseline_gain)
+                   for ev in range(-3, 4)]
+        if self.exposure_score is not None:
+            # At the shutter limit, try higher gain only if the target still cannot be fitted.
+            bracket.extend((None, 100, gain) for gain in (baseline_gain, (baseline_gain + 100) // 2, 100))
+        candidates, tried_settings = [], set()
         best_rank, best_frames, best_index = None, None, None
-        for ev in range(-3, 4):
-            exposure = int(np.clip(round(baseline_exposure * 2.0**ev), 1, 100))
-            if exposure in exposures:
+        gain_setting = baseline_gain
+        for ev, exposure, gain in bracket:
+            if ev is None and best_rank[0] > 0:
+                break
+            if (exposure, gain) in tried_settings:
                 continue
-            exposures.add(exposure)
+            tried_settings.add((exposure, gain))
+            if gain != gain_setting:
+                status = camera.set_camera_settings(sl.VIDEO_SETTINGS.GAIN, gain)
+                if status != sl.ERROR_CODE.SUCCESS:
+                    raise RuntimeError(f"Cannot set ZED bracket gain: {status}")
+                gain_setting = gain
             status = camera.set_camera_settings(sl.VIDEO_SETTINGS.EXPOSURE, exposure)
             if status != sl.ERROR_CODE.SUCCESS:
                 raise RuntimeError(f"Cannot set ZED bracket exposure: {status}")
@@ -197,9 +212,14 @@ class ZedWristCamera:
                 quality += readability if markers else 0.0
                 per_eye[view] = {"markers": markers, "contrast": contrast, "sharpness": sharpness,
                                  "white_clipped_fraction": clipped, "readability": readability}
+                if self.exposure_score is not None:
+                    per_eye[view]["target_score"] = self.exposure_score(frame)
             fallback = sum(eye["readability"] for eye in per_eye.values()) if not detected else 0.0
             rank = (len(detected), marker_views, quality if detected else fallback,
                     -abs(float(np.log2(exposure/baseline_exposure))))
+            if self.exposure_score is not None:
+                target_scores = [eye["target_score"] for eye in per_eye.values()]
+                rank = (max(target_scores), sum(target_scores), *rank)
             candidate = {"nominal_ev": ev, "relative_ev_approx": float(np.log2(exposure/baseline_exposure)),
                          "requested_exposure": exposure, "exposure": actual["exposure"], "gain": actual["gain"],
                          "unique_markers": len(detected), "marker_views": marker_views,
@@ -235,7 +255,11 @@ class ZedWristCamera:
                     tile[eye_index*180:(eye_index+1)*180] = cv2.resize(bgr, (320, 180))
                 text = f"{candidate['relative_ev_approx']:+.1f} EV | shutter {candidate['exposure']} | gain {candidate['gain']}"
                 cv2.putText(tile, text, (6, len(views)*180+22), cv2.FONT_HERSHEY_SIMPLEX, .45, (240,240,240), 1, cv2.LINE_AA)
-                cv2.putText(tile, f"Markers: {candidate['unique_markers']} | eye detections: {candidate['marker_views']}",
+                summary = f"Markers: {candidate['unique_markers']} | detections: {candidate['marker_views']}"
+                if self.exposure_score is not None:
+                    scores = [eye["target_score"] for eye in candidate["eyes"].values()]
+                    summary += f" | Board corners: {'/'.join(map(str, scores))}"
+                cv2.putText(tile, summary,
                             (6, len(views)*180+44), cv2.FONT_HERSHEY_SIMPLEX, .45, (240,240,240), 1, cv2.LINE_AA)
                 if index == best_index:
                     cv2.rectangle(tile, (1,1), (318,tile.shape[0]-2), (0,255,0), 3)

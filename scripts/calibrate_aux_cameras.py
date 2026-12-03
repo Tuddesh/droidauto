@@ -65,8 +65,14 @@ def main():
         for serial in (wrist_serial, *AUXILIARY_SERIALS):
             wrist = serial == wrist_serial
             print(f"Capturing ZED {serial}...", flush=True)
-            with ZedWristCamera(serial, "left" if wrist else "stereo") as camera:
+            with ZedWristCamera(serial, "left" if wrist else "stereo",
+                                resolution="HD720" if wrist else "HD2K") as camera:
                 camera.aruco_detector = exposure_detector
+                camera.exposure_directory = directory / "exposure" / serial
+                if not wrist:
+                    camera.exposure_score = lambda frame: (
+                        fit["corner_count"] if (fit := board_models[0].detect(frame)[1])["accepted"] else 0
+                    )
                 if wrist:
                     with DroidRobot(station.data["robot_endpoint"]) as robot:
                         before = robot.require_stationary()
@@ -84,7 +90,7 @@ def main():
                         raise ValueError(f"{serial} has no usable stereo baseline")
                     camera_midpoint = np.r_[left_right[:3, 3] / 2, 1.0]
 
-            camera_report = report["cameras"][serial] = {"eyes": {}}
+            camera_report = report["cameras"][serial] = {"exposure": frames[0].image_settings, "eyes": {}}
             center_estimates = []
             for frame in frames:
                 matches = [(model, *model.detect(frame)) for model in board_models]
