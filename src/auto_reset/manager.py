@@ -29,7 +29,7 @@ from scene import SceneObject
 from scene.transforms import pose_error, pose_to_transform, transform
 from .planner import ResetPlan, ResetPlanner
 from .target_configuration import TargetConfiguration
-from .hardware.droid import DroidRobot, IKUnreachableError
+from .hardware.droid import DroidRobot, IKUnreachableError, TrajectoryCancelled
 from .curobo_trajectory import CuroboTrajectoryPlanner, TrajectoryUnreachable
 
 if TYPE_CHECKING:
@@ -273,7 +273,8 @@ class ResetManager:
              rescan_objects: bool | None = None,
              observation_tool_pose: np.ndarray | None = None,
              trajectory_start=None, home_first: bool = True,
-             left_right_camera=None) -> ResetPlan:
+             left_right_camera=None,
+             trajectory_backend: CuroboTrajectoryPlanner | None = None) -> ResetPlan:
         """Plan the next scan or transfer stage; supplied tool pose allows offline use."""
         if target_configuration.buffer_id != self.buffer.object_id:
             raise ValueError("Target configuration belongs to a different buffer")
@@ -290,7 +291,7 @@ class ResetManager:
         if trajectory_start is not None:
             if self.station_config is None or solve_ik:
                 raise ValueError("Timed planning needs station configuration and supplies its own IK")
-            trajectory_planner = CuroboTrajectoryPlanner(self.station_config, self.buffer)
+            trajectory_planner = trajectory_backend or CuroboTrajectoryPlanner(self.station_config, self.buffer)
             home = options["home_joints_rad"]
             observation_tool_pose = trajectory_planner.tool_pose(home)
             seed = trajectory_start
@@ -419,6 +420,7 @@ class ResetManager:
                                transfers_per_object={}, reobservations=0,
                                object_placement_errors={}, failure_reason=None,
                                timing={"started_s": time.time()})
+            trajectory_backend = None
             try:
                 if self.robot is None:
                     raise ValueError("Reset execution needs a connected robot backend")
@@ -455,13 +457,21 @@ class ResetManager:
                 home = np.asarray(options.get("home_joints_rad"), dtype=float)
                 if home.shape != (7,) or not np.isfinite(home).all():
                     raise ValueError("Set reset.home_joints_rad to seven finite home joint angles")
+                if self.buffer.pose is None or self.buffer.pose_frame != "base":
+                    raise ValueError("Save the buffer pose with --scan-buffer before executing reset trajectories")
                 if self._cancel_requested.is_set():
                     raise ResetCancelled("Cancellation requested before homing")
                 self._state["phase"] = "homing"
                 self._state["current_action"] = {"type": "move", "name": "home", "joints": home.tolist()}
                 self._record("reset_home_started", joints=home.tolist())
-                print("Moving home before observing the scene...", flush=True)
-                self.robot.command_joints(home.tolist(), blocking=True)
+                print("Planning the move home with cuRobo...", flush=True)
+                trajectory_buffer_pose = self.buffer.pose.copy()
+                trajectory_backend = CuroboTrajectoryPlanner(self.station_config, self.buffer)
+                home_actions = [{"type": "move", "name": "home"}]
+                self.planner.plan_trajectories(home_actions, trajectory_backend,
+                                               start_joints=self.robot.read_state().joints, home_joints=home)
+                self._record("plan_created", stage="home", actions=home_actions)
+                self._execute(home_actions, timed=True)
                 self.robot.wait_until_stopped(
                     timeout_s=self.motion_timeout_s, settle_s=options.get("scan_settle_s", 2.5),
                     velocity_threshold_rad_s=options.get("scan_velocity_threshold_rad_s", 0.005),
@@ -543,58 +553,77 @@ class ResetManager:
                     # Supplied initial coordinates have no captured camera geometry
                     # yet. Later camera observations enable the close-up stage.
                     scan_pickup = rescan_objects and self._state.get("last_observation") is not None
-                    actions = self.plan(target, solve_ik=True, rescan_objects=scan_pickup,
-                                        observation_tool_pose=observation_tool_pose)
+                    if not np.array_equal(self.buffer.pose, trajectory_buffer_pose):
+                        trajectory_backend.planner.destroy()
+                        trajectory_backend = CuroboTrajectoryPlanner(self.station_config, self.buffer)
+                        trajectory_buffer_pose = self.buffer.pose.copy()
+                    actions = self.plan(target, rescan_objects=scan_pickup, home_first=False,
+                                        trajectory_start=self.robot.read_state().joints,
+                                        trajectory_backend=trajectory_backend)
                     self._record("plan_created", stage="scan" if scan_pickup else "transfer", actions=actions)
                     if scan_pickup:
                         self._state["phase"] = "executing"
-                        self._execute(actions)
+                        self._execute(actions, timed=True)
                         self._state["phase"] = "planning"
-                        actions = self.plan(target, solve_ik=True, rescan_objects=False,
-                                            observation_tool_pose=observation_tool_pose)
+                        actions = self.plan(target, rescan_objects=False, home_first=False,
+                                            trajectory_start=self.robot.read_state().joints,
+                                            trajectory_backend=trajectory_backend)
                         self._record("plan_created", stage="transfer", actions=actions)
                     self._state["phase"] = "executing"
                     # A manipulation may disturb other objects. The next decision
                     # must use a new scan of all task objects, never these old poses.
                     for key in self.target_configuration.poses:
                         self.objects[key].mark_unobserved()
-                    self._execute(actions)
+                    self._execute(actions, timed=True)
                     self._state["manipulations"] += 1
                     transfers[object_id] = transfers.get(object_id, 0) + 1
                     self._state["reobservations"] = 0
                     self._record("reset_action_finished", object_id=object_id,
                                  manipulation=self._state["manipulations"])
             except (Exception, KeyboardInterrupt) as exc:
-                self._state.update(phase="cancelled" if isinstance(exc, (ResetCancelled, KeyboardInterrupt)) else "failed",
+                self._state.update(phase="cancelled" if isinstance(
+                    exc, (ResetCancelled, TrajectoryCancelled, KeyboardInterrupt)) else "failed",
                                    success=False, failure_reason=str(exc) or type(exc).__name__)
                 self._record("reset_failed", phase=self._state["phase"], reason=self._state["failure_reason"],
                              current_action=self._state["current_action"], traceback=traceback.format_exc())
                 raise
             finally:
                 self._state["timing"]["execution_finished_s"] = time.time()
+                if trajectory_backend is not None:
+                    trajectory_backend.planner.destroy()
         finally:
             self._run_lock.release()
 
     def cancel(self) -> None:
-        """Request a stop between commands; cannot interrupt a blocking DROID RPC."""
+        """Stop advancing through a trajectory or the next reset action."""
         self._cancel_requested.set()
 
-    def _execute(self, actions: ResetPlan) -> None:
-        """Send endpoints once and wait for joint motion to settle before advancing."""
-        if any("trajectory" in action for action in actions):
-            raise RuntimeError("Timed cuRobo plans require a verified DROID trajectory follower")
+    def _execute(self, actions: ResetPlan, *, timed: bool = False) -> None:
+        """Execute a reset stage in order, waiting for motion before gripper actions."""
+        if timed and any(action["type"] == "move" and "trajectory" not in action for action in actions):
+            raise RuntimeError("Reset motion requires a timed cuRobo trajectory for every move")
         for index, action in enumerate(actions):
             if self._cancel_requested.is_set():
                 raise ResetCancelled("Cancellation requested; no further commands sent")
-            self._state["current_action"] = {"index": index, **action}
+            trajectory = action.get("trajectory")
+            self._state["current_action"] = {
+                "index": index, **{key: value for key, value in action.items() if key != "trajectory"}
+            }
+            if trajectory is not None:
+                self._state["current_action"]["trajectory_samples"] = len(trajectory["time_s"])
             self._record("action_started", **self._state["current_action"])
             kind = action["type"]
             reached = {}
             if kind == "move":
-                self.robot.command_joints(action["joints"], blocking=True)
-                self.robot.wait_until_stopped(timeout_s=self.motion_timeout_s)
-                # Where the arm settled, for comparison with the commanded endpoint.
-                state = self.robot.read_state()
+                if trajectory is not None:
+                    print(f"Following cuRobo {action['name']} trajectory ({len(trajectory['time_s'])} samples)...",
+                          flush=True)
+                    state = self.robot.follow_trajectory(trajectory, timeout_s=self.motion_timeout_s,
+                                                         cancel_event=self._cancel_requested)
+                else:
+                    self.robot.command_joints(action["joints"], blocking=True)
+                    self.robot.wait_until_stopped(timeout_s=self.motion_timeout_s)
+                    state = self.robot.read_state()
                 reached = {"reached_tool_pose": state.tool_pose.tolist(), "reached_joints": state.joints.tolist()}
             elif kind == "open_gripper":
                 self.robot.open_gripper()

@@ -6,7 +6,7 @@
 DroidAuto client on the control PC
     ├── ZED camera acquisition
     ├── scene/reset framework
-    ├── cuRobo IK on the local CUDA GPU
+    ├── cuRobo motion planning on the local CUDA GPU
     └── ZeroRPC → DROID server on NUC → Polymetis → Franka and gripper
 ```
 
@@ -35,6 +35,7 @@ The backend provides:
 - explicit `initialize()` controller startup;
 - `read_state()`, `require_stationary()` and `read_calibration_pose()`;
 - `joint_target_for_pose()`, `command_pose()` and `command_joints()`;
+- `follow_trajectory()` for timed joint samples and tracking feedback;
 - blocking `open_gripper()` / `close_gripper()`, `read_gripper_position()` and
   `wait_until_stopped()`.
 
@@ -90,29 +91,27 @@ selected. There is no CPU or remote-IK fallback.
 CUDA Graph capture is disabled by default (`ik.use_cuda_graph=false`); the
 solver still runs on CUDA. This avoids graph-capture invalidation at startup.
 
-Reset planning solves all endpoint joint targets for each stage before sending
-that stage's arm or gripper commands. Camera-observed cubes first get a close-up
-scan stage; after the new observation, all transfer endpoints are solved before
-pickup. Each move retains both its Cartesian pose and seven joint
-angles. `ik_solved` events record joint targets, pose errors and minimum
-distance from the effective joint bounds. A failed solve aborts planning.
+`--execute` plans home from live feedback and plans each scan and transfer stage
+before sending its commands. The transfer starts from fresh feedback after the
+close-up. A saved buffer calibration is required before homing. Use the station's
+`ik.auxiliary_camera_centers_m` map or pass `--aux-camera-calibration PATH`.
 
-The underlying move is generated in joint space; the backend does not promise
-a straight Cartesian path. No client interpolation or scene-reset policy is
-implemented by this backend. `wait_until_stopped()` waits for sustained low
-joint velocities and checks the server's previous-command status, without
-comparing the tool pose to the requested endpoint. Gripper methods call
-`update_gripper(position, False, True)` once, with 0 open and 1 closed.
+Playback sends each successive planned sample through nonblocking
+`update_joints`. It paces the stream to DROID's 15 Hz command rate and waits
+for fresh tracking feedback before advancing. Gripper actions follow verified
+arrival. On cancellation or tracking failure, playback requests a hold if fresh
+feedback is available. If connectivity is lost, the controller can retain its
+last setpoint. DROID exposes no buffered trajectory or remote stop through
+this interface.
 
 ## Current integration limitations
 
-- The live DROID endpoint path checks IK feasibility and arm self-collision. Set
+- The standalone endpoint path checks IK feasibility and arm self-collision. Set
   `ik.auxiliary_camera_centers_m` to a map of auxiliary camera names to
   measured robot-base `[x, y, z]` in metres. Each center adds a fixed
   200 mm diameter obstacle to endpoint IK. Use
   `scripts/calibrate_aux_cameras.py --config CONFIG --apply` to capture a
   stationary ChArUco board and review the centers before applying them.
-  The offline cuRobo trajectory planner is described below.
 - Some server motion paths suppress controller exceptions. A completed RPC
   alone is not an independently measured placement result.
 - A blocking command may remain pending after an interrupted move. The client
@@ -144,8 +143,7 @@ refined observation with `home_first: false`.
 The response contains timed joint samples for each move and separate observation
 and gripper actions. The collision model includes the table, buffer floor,
 calibrated auxiliary-camera spheres, and approximate gripper, wrist camera,
-and carried-object geometry. Execution of these samples requires a verified
-DROID trajectory follower. The offline command opens neither DROID nor ZED.
+and carried-object geometry. The offline command opens neither DROID nor ZED.
 
 ## Camera backend
 

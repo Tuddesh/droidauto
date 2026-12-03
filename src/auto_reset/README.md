@@ -44,24 +44,14 @@ A transfer is: initial lift at current XY → open → above pickup → pickup �
 close → lift → above destination → place → open → retreat → return to the
 observation pose. Transit height is
 absolute base Z, raised as needed above pickup/place tool heights by the
-configured lift clearance. There is no scene collision model, trajectory optimizer,
-client-side interpolation or positional-error gate. These are endpoints;
-DROID's joint-space trajectory between them need not be Cartesian-straight.
-The IK planner uses the first configured grasp for which every transfer
-waypoint solves. If a candidate fails, it tries the next one before moving.
+configured lift clearance. cuRobo plans a timed, collision-checked trajectory
+for every arm leg. If one fails, the manager can try the next grasp before
+moving. The payload is included between the grasp and release.
 
-Before each manipulation, cuRobo solves its endpoint poses on the configured CUDA GPU,
-with the station's joint bounds and Panda arm self-collision model. Solutions
-are selected near the preceding joint configuration and stored as seven joint
-angles per move. A failed solve prevents the entire command sequence from
-starting. Execution sends only joint targets to DROID, without remote IK.
-The Robotiq and scene are not included in collision geometry.
-
-Each arm command is blocking, followed by a sustained-low-joint-velocity wait.
-A server-reported unsuccessful command or exception aborts the remaining
-sequence. Motion RPCs are not retried. Gripper endpoints use normalized 0/1.
-Cancellation is cooperative between blocking commands, not an emergency stop.
-An interrupted transfer performs no automatic gripper opening or recovery.
+DroidAuto streams the joint samples to DROID and checks measured tracking.
+The arm settles at the end of each leg before proceeding. Gripper actions
+use normalized 0/1. Cancellation interrupts trajectory playback without opening
+the gripper. Playback details are in [DROID integration](../../docs/DROID_SERVER.md).
 
 ## Supplied observations and verification
 

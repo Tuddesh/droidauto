@@ -24,10 +24,9 @@ pose and source image; subsequent resets reuse that fixed pose.
   **(4,1)**, allowing rim overhang. Heights follow the station geometry.
 - Configured grasps are **T_object_tool**, using DROID's actual reported tool
   frame. A top-grasp helper accepts a measured tool-to-gripping-point offset.
-- Planning creates lift/transit/pick/place/gripper endpoints. There is no dense
-  interpolation or client-side positional-error gate. cuRobo solves endpoint IK
-  on the local CUDA GPU; DROID executes the resulting joint targets. The client
-  waits for joint motion to settle before sending another endpoint.
+- Reset planning uses cuRobo on the CUDA GPU to generate timed, collision-checked
+  paths for homing, scanning and transfers. DroidAuto streams the joint samples
+  through DROID and checks tracking before advancing.
 - Each reset task first homes using `reset.home_joints_rad` and waits for the
   arm to settle. Scans start from home; the fixed buffer calibration is reused.
 - Reset execution repeats scene observation, target comparison and one
@@ -38,10 +37,9 @@ pose and source image; subsequent resets reuse that fixed pose.
   scans. Cancellation and hardware/capture failures stop the operation.
 - Events, commands, errors and final placement deviations are logged as JSONL.
 
-This is a simple endpoint transfer planner, not collision-aware path planning.
-The corridor must be clear. Joint-space moves between endpoints do not promise
-straight Cartesian paths. No automatic retry of a motion command is performed.
-Hardware integration limitations are described in [DROID integration](docs/DROID_SERVER.md).
+The collision model includes the calibrated auxiliary-camera spheres, table,
+buffer floor and approximate gripper, wrist-camera and payload envelopes.
+Playback details are in [DROID integration](docs/DROID_SERVER.md).
 
 ## Layout
 

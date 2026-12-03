@@ -89,11 +89,11 @@ def main():
                         help="Supply example object coordinates; buffer is detected or loaded from calibration")
     inputs.add_argument("--detect-objects", action="store_true",
                         help="Detect configured objects and use the example buffer target; --execute enables movement")
-    parser.add_argument("--execute", action="store_true", help="Allow resets using DROID's existing endpoint moves")
+    parser.add_argument("--execute", action="store_true", help="Plan and follow cuRobo reset trajectories on DROID")
     parser.add_argument("--offline", action="store_true",
                         help="Generate a timed cuRobo plan from a recorded scene and start_joints_rad")
     parser.add_argument("--aux-camera-calibration", type=Path,
-                        help="Use calibrated auxiliary camera centers from this report for offline planning")
+                        help="Use measured auxiliary camera centers from a saved calibration report")
     parser.add_argument("--scan-buffer", action="store_true", help="Capture the stationary buffer again instead of loading its saved pose")
     parser.add_argument("--review-buffer", action="store_true", help="Show frozen buffer/object scans and wait for accept/retake/cancel")
     parser.add_argument("--no-review", action="store_true", help="Skip interactive capture review for automated JSON callers")
@@ -104,8 +104,6 @@ def main():
     if args.offline and (not args.request or args.execute or args.initialize_controllers
                          or args.scan_buffer or args.review_buffer):
         parser.error("--offline requires --request and excludes execution, controller initialization and camera scans")
-    if args.aux_camera_calibration is not None and not args.offline:
-        parser.error("--aux-camera-calibration requires --offline")
     config = StationConfig(args.config)
     if args.aux_camera_calibration is not None:
         camera_calibration = json.loads(args.aux_camera_calibration.read_text())
@@ -147,7 +145,7 @@ def main():
         options = config.data.get("reset", {})
         calibration_path = config.resolve(config.data["calibration_file"])
         calibration = (BufferCalibration.load(calibration_path)
-                       if calibration_path.exists() and not args.scan_buffer
+                       if calibration_path.exists() and (not args.scan_buffer or args.execute)
                        and not (args.offline and "buffer_pose" in request) else None)
         camera = None
         needs_camera = (

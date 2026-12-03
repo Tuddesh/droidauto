@@ -1,8 +1,8 @@
 """Existing DROID hardware backend, independent of experiment entry points.
 
-Connections and controller initialization are explicit. Endpoint IK runs locally
-on an NVIDIA GPU with cuRobo; DROID receives joint targets only. Gripper commands
-and motion-settling waits use the existing server API.
+Connections and controller initialization are explicit. Full reset trajectories
+use DROID's asynchronous joint setpoints with measured tracking feedback.
+Standalone endpoint and gripper commands also use the existing server API.
 """
 
 from dataclasses import dataclass
@@ -18,10 +18,19 @@ LOG = logging.getLogger(__name__)
 MIN_FINGERTIP_BASE_Z_M = -0.038  # 2 mm above the table at base Z = -0.040 m.
 FLANGE_TO_CLOSED_FINGERTIP_M = 0.178
 GRIPPER_SETTLE_S = 2.5
+DROID_SETPOINT_PERIOD_S = 1 / 15
+TRAJECTORY_RPC_TIMEOUT_S = 0.3
+TRAJECTORY_SAMPLE_TIMEOUT_S = 0.6
+TRAJECTORY_TRACKING_RAD = 0.025
+TRAJECTORY_ENDPOINT_RAD = 0.008
 
 
 class IKUnreachableError(RuntimeError):
     """The solver returned no feasible joint configuration for this target."""
+
+
+class TrajectoryCancelled(InterruptedError):
+    """Trajectory playback was cancelled by the reset manager."""
 
 
 @dataclass
@@ -152,11 +161,12 @@ class DroidRobot:
                 raise TimeoutError(f"DROID startup did not become ready within {timeout_s:g} s. {detail}") from last_error
             time.sleep(min(poll_interval_s, remaining))
 
-    def read_state(self) -> RobotState:
+    def read_state(self, *, rpc_timeout_s=None) -> RobotState:
         # Adjacent orchestration calls can fall within one server update. Allow
         # a brief wait for a new sample; never reuse a frozen sample for motion.
+        options = {} if rpc_timeout_s is None else {"timeout": rpc_timeout_s}
         for attempt in range(4):
-            state, stamp = self._client.get_robot_state()
+            state, stamp = self._client.get_robot_state(**options)
             timestamp = float(stamp["robot_timestamp_seconds"]) + float(stamp["robot_timestamp_nanos"]) / 1e9
             if self._last_stamp is None or timestamp > self._last_stamp:
                 break
@@ -326,12 +336,95 @@ class DroidRobot:
         joints = self.joint_target_for_pose(target)
         return self.command_joints(joints, blocking=blocking)
 
-    def command_joints(self, joints, blocking=True):
+    def command_joints(self, joints, blocking=True, *, rpc_timeout_s=None):
         """Send a taught seven-joint endpoint through DROID's joint API."""
         joints = np.asarray(joints, dtype=float)
         if joints.shape != (7,) or not np.isfinite(joints).all():
             raise ValueError("Expected seven finite joint angles in radians")
-        return self._client.update_joints(joints.tolist(), False, blocking)
+        options = {} if rpc_timeout_s is None else {"timeout": rpc_timeout_s}
+        return self._client.update_joints(joints.tolist(), False, blocking, **options)
+
+    def follow_trajectory(self, trajectory, *, timeout_s, cancel_event=None) -> RobotState:
+        """Stream every planned sample and advance only with fresh tracking feedback.
+
+        The DROID RPC returns after scheduling its worker. Feedback is the
+        confirmation of tracking; DROID has no buffered playback or stop RPC.
+        Playback preserves sample order and may slow down for tracking.
+        """
+        times = np.asarray(trajectory["time_s"], dtype=float)
+        positions = np.asarray(trajectory["joint_positions_rad"], dtype=float)
+        if (times.ndim != 1 or len(times) == 0 or positions.shape != (len(times), 7)
+                or not np.isfinite(positions).all() or not np.isfinite(times).all()
+                or times[0] != 0 or np.any(np.diff(times) <= 0)):
+            raise ValueError("Expected finite, ordered times and seven joints per trajectory sample")
+        planned_duration = np.maximum(np.diff(times), DROID_SETPOINT_PERIOD_S).sum()
+        if not np.isfinite(timeout_s) or timeout_s <= planned_duration:
+            raise ValueError(f"Trajectory requires more than {planned_duration:.1f} s at DROID's setpoint rate")
+        if cancel_event is not None and cancel_event.is_set():
+            raise TrajectoryCancelled("Cancellation requested before trajectory playback")
+        feedback = self.read_state(rpc_timeout_s=TRAJECTORY_RPC_TIMEOUT_S)
+        if (not feedback.command_successful or np.max(np.abs(feedback.joints - positions[0])) > TRAJECTORY_ENDPOINT_RAD
+                or np.max(np.abs(feedback.joint_velocities)) > 0.02):
+            raise RuntimeError("Robot is not settled at the start of the planned trajectory")
+        if len(times) == 1:
+            return feedback
+
+        last_sent_at = time.monotonic()
+        deadline = last_sent_at + timeout_s
+        sent = False
+        try:
+            # Each turn confirms the previous target before advancing. The
+            # final turn checks arrival without sending another setpoint.
+            for index in range(1, len(times) + 1):
+                final = index == len(times)
+                target = positions[index - 1]
+                interval = DROID_SETPOINT_PERIOD_S if final else max(times[index] - times[index - 1],
+                                                                     DROID_SETPOINT_PERIOD_S)
+                earliest = last_sent_at + interval
+                sample_deadline = min(deadline, earliest + (2.0 if final else TRAJECTORY_SAMPLE_TIMEOUT_S))
+                settled_at = None
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise TrajectoryCancelled("Cancellation requested during trajectory playback")
+                    now = time.monotonic()
+                    if now >= sample_deadline:
+                        raise TimeoutError(f"DROID did not track trajectory sample {index - 1}/{len(times) - 1}")
+                    if now < earliest:
+                        time.sleep(min(earliest - now, DROID_SETPOINT_PERIOD_S))
+                        continue
+                    feedback = self.read_state(rpc_timeout_s=min(TRAJECTORY_RPC_TIMEOUT_S, sample_deadline - now))
+                    if not feedback.command_successful:
+                        raise RuntimeError("DROID rejected a command during trajectory playback")
+                    error = np.max(np.abs(feedback.joints - target))
+                    if not final and error <= TRAJECTORY_TRACKING_RAD:
+                        break
+                    if final and error <= TRAJECTORY_ENDPOINT_RAD and np.max(np.abs(feedback.joint_velocities)) <= 0.02:
+                        settled_at = time.monotonic() if settled_at is None else settled_at
+                        if time.monotonic() - settled_at >= 0.2:
+                            return feedback
+                    else:
+                        settled_at = None
+                    time.sleep(DROID_SETPOINT_PERIOD_S / 2)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TrajectoryCancelled("Cancellation requested during trajectory playback")
+                last_sent_at = time.monotonic()
+                if last_sent_at >= sample_deadline:
+                    raise TimeoutError(f"DROID trajectory sample {index} missed its tracking deadline")
+                sent = True  # A timed-out RPC may still have reached DROID.
+                self.command_joints(positions[index], blocking=False,
+                                    rpc_timeout_s=min(TRAJECTORY_RPC_TIMEOUT_S, deadline - last_sent_at))
+        except (Exception, KeyboardInterrupt):
+            if sent:
+                # With live feedback, replace the last desired target with the
+                # measured joints. If the connection is gone, the server may
+                # continue holding the last target it accepted.
+                try:
+                    feedback = self.read_state(rpc_timeout_s=TRAJECTORY_RPC_TIMEOUT_S)
+                    if feedback.command_successful:
+                        self.command_joints(feedback.joints, blocking=False, rpc_timeout_s=TRAJECTORY_RPC_TIMEOUT_S)
+                except Exception:
+                    LOG.warning("Could not request an arm hold after interrupted trajectory playback", exc_info=True)
+            raise
 
     def open_gripper(self) -> None:
         """Command fully open, then allow 2.5 seconds for physical movement."""

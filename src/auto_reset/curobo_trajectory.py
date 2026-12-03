@@ -182,6 +182,8 @@ class CuroboTrajectoryPlanner:
 
         self.station = station
         self.options = station.data["ik"]
+        if "trajectory_collision" not in station.data:
+            raise ValueError("Configure trajectory_collision for this station; see configs/station.example.json")
         device = torch.device(self.options["device"])
         if device.type != "cuda" or not torch.cuda.is_available():
             raise RuntimeError("Trajectory planning requires an available NVIDIA CUDA GPU")
