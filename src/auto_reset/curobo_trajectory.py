@@ -19,7 +19,6 @@ JOINT_NAMES = tuple(f"panda_joint{i}" for i in range(1, 8))
 PAYLOAD_LINK = "attached_object"
 TOOL_LINK = "droid_tool"
 SAMPLE_PERIOD_S = 1 / CONTROLLER_HZ
-PLAYBACK_TIME_SCALE = 3
 CARTESIAN_PATH_TOLERANCE = (0.005, 0.03)
 
 
@@ -85,6 +84,8 @@ def make_robot_model(options, device_cfg, *, tool_spheres=None):
     for key in ("default_joint_position", "null_space_weight", "cspace_distance_weight"):
         cspace[key] = [cspace[key][index] for index in indices]
     cspace["joint_names"] = list(JOINT_NAMES)
+    if tool_spheres is not None:
+        cspace["max_acceleration"] = 0.5
     model = RobotCfg.create(robot_data, device_cfg=device_cfg)
     bounds = model.kinematics.get_joint_limits()
     if tuple(bounds.joint_names) != JOINT_NAMES:
@@ -308,11 +309,11 @@ class CuroboTrajectoryPlanner:
         samples = result.get_interpolated_plan()
         if not samples.position.is_cuda or tuple(samples.joint_names) != JOINT_NAMES:
             raise RuntimeError("Unexpected device or joint order in cuRobo trajectory")
-        nominal_positions = samples.position.reshape(-1, 7)
-        if len(nominal_positions) < 2:
+        positions = samples.position.reshape(-1, 7)
+        if len(positions) < 2:
             raise TrajectoryUnreachable("cuRobo returned too few trajectory samples")
         duration = float(result.motion_time().item())
-        times = np.arange(len(nominal_positions), dtype=float) * SAMPLE_PERIOD_S
+        times = np.arange(len(positions), dtype=float) * SAMPLE_PERIOD_S
         times[-1] = duration
         if (not np.isfinite(times).all() or (np.diff(times) <= 0).any()
                 or times[-1] - times[-2] > SAMPLE_PERIOD_S + 1e-5):
@@ -324,16 +325,6 @@ class CuroboTrajectoryPlanner:
                     (values < bounds[0] - 1e-3).any() or (values > bounds[1] + 1e-3).any()):
                 raise TrajectoryUnreachable(f"Timed trajectory exceeds joint {field} limits")
 
-        # Stretch each interval over three 1 kHz controller ticks. Fill in the
-        # extra samples along the same joint path, then check those samples too.
-        ticks = torch.arange((len(nominal_positions) - 1) * PLAYBACK_TIME_SCALE + 1,
-                             device=nominal_positions.device)
-        left = ticks // PLAYBACK_TIME_SCALE
-        right = (left + 1).clamp(max=len(nominal_positions) - 1)
-        fraction = (ticks % PLAYBACK_TIME_SCALE).to(nominal_positions.dtype)[:, None] / PLAYBACK_TIME_SCALE
-        positions = torch.lerp(nominal_positions[left], nominal_positions[right], fraction)
-        nominal_velocities = samples.velocity.reshape(-1, 7)
-        velocities = torch.lerp(nominal_velocities[left], nominal_velocities[right], fraction) / PLAYBACK_TIME_SCALE
         fk = self.validate_samples(positions)
         if not torch.allclose(positions[0], state.position[0], atol=1e-5, rtol=0):
             raise TrajectoryUnreachable("Timed trajectory does not start at the supplied joints")
@@ -364,9 +355,8 @@ class CuroboTrajectoryPlanner:
                 if (max(deviation) > CARTESIAN_PATH_TOLERANCE[0]
                         or max(rotation_error) > CARTESIAN_PATH_TOLERANCE[1]):
                     raise TrajectoryUnreachable("Timed trajectory leaves the straight Cartesian approach corridor")
-        times = np.arange(len(positions), dtype=float) * SAMPLE_PERIOD_S
         return {"time_s": times.tolist(), "joint_positions_rad": positions.cpu().tolist(),
-                "joint_velocities_rad_s": velocities.cpu().tolist()}
+                "joint_velocities_rad_s": samples.velocity.reshape(-1, 7).cpu().tolist()}
 
     def validate_samples(self, positions):
         """Check joint bounds and collision constraints at samples and their midpoints."""
