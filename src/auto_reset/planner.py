@@ -1,11 +1,10 @@
-"""Simple endpoint pick-and-place planning from supplied object poses.
+"""Pick-and-place waypoints and offline trajectories from supplied object poses.
 
 The planner composes camera/tool mounts and object grasps into scan or transfer
 waypoints. A scan ends at an observation action; pickup is replanned afterwards
 from the refined pose. Transfers can end at the observation pose for the next
-scene scan. Poses are in robot-base coordinates. It does not run IK,
-interpolate trajectories or perform collision avoidance; the transit corridor
-must be clear and DROID executes each endpoint.
+scene scan. Poses are in robot-base coordinates. Offline plans use a cuRobo
+backend to replace each move with a timed, collision-checked joint trajectory.
 """
 
 from __future__ import annotations
@@ -17,6 +16,7 @@ import numpy as np
 
 from scene import SceneObject
 from scene.transforms import transform
+from .curobo_trajectory import TrajectoryUnreachable
 from .target_configuration import TargetConfiguration
 
 ResetPlan = list[dict[str, object]]
@@ -32,6 +32,50 @@ class ResetPlanner:
             raise ValueError("Lift clearance must be positive")
         self.transit_height_m = float(transit_height_m)
         self.lift_clearance_m = float(lift_clearance_m)
+
+    def plan_trajectories(self, actions, backend, *, start_joints, home_joints, scene_object=None):
+        """Plan a stage without side effects, carrying geometry between grasp and release."""
+        joints = start_joints
+        planned = []
+        try:
+            for action in actions:
+                kind = action["type"]
+                name = action["name"]
+                if kind == "move":
+                    try:
+                        if name in ("home", "return_to_observation"):
+                            trajectory = backend.plan_segment(joints, goal_joints=home_joints)
+                        else:
+                            # Leave the long transit to the free-space solver.
+                            # Constrain the short part closest to the pickup or placement.
+                            if name in ("pick", "place", "lift", "retreat"):
+                                approaching = name in ("pick", "place")
+                                near = (transform(action["pose"]) if approaching else backend.tool_pose(joints))
+                                near[2, 3] += self.lift_clearance_m
+                                near_name = {"pick": "pre_pick", "place": "pre_place",
+                                             "lift": "clear_pick", "retreat": "clear_place"}[name]
+                                near_path = backend.plan_segment(joints, goal_pose=near, linear=not approaching)
+                                planned.append({**action, "name": near_name, "pose": near.tolist(),
+                                                "trajectory": near_path})
+                                joints = near_path["joint_positions_rad"][-1]
+                            trajectory = backend.plan_segment(
+                                joints, goal_pose=action["pose"],
+                                linear=name in ("pick", "place"),
+                            )
+                    except TrajectoryUnreachable as exc:
+                        raise TrajectoryUnreachable(f"{name}: {exc}") from exc
+                    action["trajectory"] = trajectory
+                    joints = trajectory["joint_positions_rad"][-1]
+                elif kind == "close_gripper":
+                    when_closed = np.linalg.inv(transform(scene_object.pose)) @ backend.tool_pose(joints)
+                    backend.set_payload(scene_object, when_closed, joints)
+                elif kind == "open_gripper":
+                    backend.set_payload()
+                planned.append(action)
+        finally:
+            backend.set_payload()
+        actions[:] = planned
+        return joints
 
     def plan(self, objects: Mapping[str, SceneObject], target_configuration: TargetConfiguration,
              *, buffer_pose: np.ndarray, current_tool_pose: np.ndarray,

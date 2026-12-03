@@ -30,6 +30,7 @@ from scene.transforms import pose_error, pose_to_transform, transform
 from .planner import ResetPlan, ResetPlanner
 from .target_configuration import TargetConfiguration
 from .hardware.droid import DroidRobot, IKUnreachableError
+from .curobo_trajectory import CuroboTrajectoryPlanner, TrajectoryUnreachable
 
 if TYPE_CHECKING:
     from buffer import Buffer
@@ -270,7 +271,9 @@ class ResetManager:
     def plan(self, target_configuration: TargetConfiguration, *,
              current_tool_pose: np.ndarray | None = None, solve_ik: bool = False,
              rescan_objects: bool | None = None,
-             observation_tool_pose: np.ndarray | None = None) -> ResetPlan:
+             observation_tool_pose: np.ndarray | None = None,
+             trajectory_start=None, home_first: bool = True,
+             left_right_camera=None) -> ResetPlan:
         """Plan the next scan or transfer stage; supplied tool pose allows offline use."""
         if target_configuration.buffer_id != self.buffer.object_id:
             raise ValueError("Target configuration belongs to a different buffer")
@@ -280,22 +283,45 @@ class ResetManager:
             self.observe(detect_buffer=True)
         if self.buffer.pose is None or self.buffer.pose_frame != "base":
             raise ValueError("Buffer detection did not establish its base-frame pose")
-        if current_tool_pose is None:
+        report = self._state.get("last_observation")
+        options = {} if self.station_config is None else self.station_config.data.get("reset", {})
+        trajectory_planner = None
+        actions = []
+        if trajectory_start is not None:
+            if self.station_config is None or solve_ik:
+                raise ValueError("Timed planning needs station configuration and supplies its own IK")
+            trajectory_planner = CuroboTrajectoryPlanner(self.station_config, self.buffer)
+            home = options["home_joints_rad"]
+            observation_tool_pose = trajectory_planner.tool_pose(home)
+            seed = trajectory_start
+            if home_first:
+                actions = [{"type": "move", "name": "home"}]
+                seed = self.planner.plan_trajectories(actions, trajectory_planner,
+                                                      start_joints=seed, home_joints=home)
+            current_tool_pose = trajectory_planner.tool_pose(seed)
+        elif current_tool_pose is None:
             if self.robot is None:
                 raise ValueError("Offline planning needs current_tool_pose")
             current_tool_pose = self.robot.read_state().tool_pose
-        report = self._state.get("last_observation")
-        options = {} if self.station_config is None else self.station_config.data.get("reset", {})
         if rescan_objects is None:
             rescan_objects = report is not None and options.get("rescan_before_pick", True)
         scan_options = {}
         if rescan_objects:
-            if report is None:
+            if report is None and trajectory_planner is None:
                 raise ValueError("Close-up scanning needs an initial camera observation")
-            mount = report.get("tool_left_camera")
+            if report is None:
+                mount_value = self.station_config.camera.get("tool_left_camera_pose")
+                mount = None if mount_value is None else self.station_config.read_pose(mount_value)
+                if self.station_config.camera.get("view") == "stereo" and left_right_camera is None:
+                    raise ValueError("Offline stereo scanning needs the saved left_right_camera transform")
+                right = None if left_right_camera is None else {
+                    "left_camera_eye": self.station_config.read_pose(left_right_camera),
+                }
+            else:
+                mount = report.get("tool_left_camera")
+                right = report["eyes"].get("right")
             if mount is None:
                 raise ValueError("Initial camera observation does not contain its camera mounting transform")
-            right = report["eyes"].get("right")
             if right is not None and right.get("left_camera_eye") is None:
                 raise ValueError("Stereo scanning needs the measured right-eye transform")
             scan_options = {"tool_left_camera": transform(mount),
@@ -303,13 +329,13 @@ class ResetManager:
                             "scan_distance_m": options.get("scan_distance_m", 0.25)}
         if solve_ik and self.robot is None:
             raise ValueError("Joint planning needs a robot backend with local cuRobo IK")
-        seed = self.robot.read_state().joints if solve_ik else None
-        actions = []
+        if trajectory_planner is None:
+            seed = self.robot.read_state().joints if solve_ik else None
         for object_id, buffer_target in target_configuration.poses.items():
             if object_id not in self.objects:
                 raise KeyError(f"Unknown target object: {object_id}")
             obj = self.objects[object_id]
-            grasp_count = len(obj.grasp_poses()) if solve_ik and not rescan_objects else 1
+            grasp_count = len(obj.grasp_poses()) if (solve_ik or trajectory_planner is not None) and not rescan_objects else 1
             for grasp_index in range(grasp_count):
                 transfer = self.planner.plan_pick_place(
                     obj, self.buffer.pose @ buffer_target, current_tool_pose=current_tool_pose,
@@ -336,6 +362,19 @@ class ResetManager:
                             candidate_seed = np.asarray(joints, dtype=float)
                             self._record("ik_solved", name=action["name"], object_id=object_id,
                                          grasp_index=grasp_index, **self.robot.last_ik)
+                    if trajectory_planner is not None:
+                        candidate_seed = self.planner.plan_trajectories(
+                            transfer, trajectory_planner, start_joints=seed, home_joints=home,
+                            scene_object=obj,
+                        )
+                except TrajectoryUnreachable as exc:
+                    self._record("trajectory_failed", object_id=object_id,
+                                 grasp_index=grasp_index, reason=str(exc))
+                    if grasp_index == grasp_count - 1:
+                        raise TrajectoryUnreachable(
+                            f"{object_id}, after {grasp_count} grasp candidate(s): {exc}"
+                        ) from exc
+                    continue
                 except IKUnreachableError as exc:
                     self._record("ik_failed", name=action["name"], object_id=object_id,
                                  grasp_index=grasp_index, reason=str(exc))
@@ -349,7 +388,8 @@ class ResetManager:
             if rescan_objects:
                 break
             seed = candidate_seed
-            current_tool_pose = transform(transfer[-1]["pose"])
+            current_tool_pose = (transform(transfer[-1]["pose"]) if trajectory_planner is None
+                                 else trajectory_planner.tool_pose(seed))
         return actions
 
     def reset(self, target_configuration: TargetConfiguration, *, rescan_objects: bool | None = None,
@@ -541,6 +581,8 @@ class ResetManager:
 
     def _execute(self, actions: ResetPlan) -> None:
         """Send endpoints once and wait for joint motion to settle before advancing."""
+        if any("trajectory" in action for action in actions):
+            raise RuntimeError("Timed cuRobo plans require a verified DROID trajectory follower")
         for index, action in enumerate(actions):
             if self._cancel_requested.is_set():
                 raise ResetCancelled("Cancellation requested; no further commands sent")

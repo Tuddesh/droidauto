@@ -106,14 +106,13 @@ comparing the tool pose to the requested endpoint. Gripper methods call
 
 ## Current integration limitations
 
-- IK checks endpoint feasibility and arm self-collision. Set
+- The live DROID endpoint path checks IK feasibility and arm self-collision. Set
   `ik.auxiliary_camera_centers_m` to a map of auxiliary camera names to
   measured robot-base `[x, y, z]` in metres. Each center adds a fixed
   200 mm diameter obstacle to endpoint IK. Use
   `scripts/calibrate_aux_cameras.py --config CONFIG --apply` to capture a
   stationary ChArUco board and review the centers before applying them.
-  There is no table,
-  buffer or Robotiq collision model, and no continuous-path collision check.
+  The offline cuRobo trajectory planner is described below.
 - Some server motion paths suppress controller exceptions. A completed RPC
   alone is not an independently measured placement result.
 - A blocking command may remain pending after an interrupted move. The client
@@ -126,6 +125,27 @@ comparing the tool pose to the requested endpoint. Gripper methods call
 - The camera-to-tool mounting frame must match the backend's reported tool
   frame; a transform measured against a different Franka end-effector frame
   requires frame conversion.
+
+## Offline cuRobo planning
+
+On the CUDA workstation, run a recorded plan request with:
+
+```bash
+python -m auto_reset --offline --config configs/station.example.json \
+  --request recorded-scene.json --aux-camera-calibration path/to/calibration.json
+```
+
+The request supplies `start_joints_rad`, object `observations`, and `targets`.
+It uses the saved buffer pose unless the request includes `buffer_pose`.
+Set `rescan_objects` and provide the saved `left_right_camera` transform to
+plan a stereo scan. Replan the transfer from its final joint sample and the
+refined observation with `home_first: false`.
+
+The response contains timed joint samples for each move and separate observation
+and gripper actions. The collision model includes the table, buffer floor,
+calibrated auxiliary-camera spheres, and approximate gripper, wrist camera,
+and carried-object geometry. Execution of these samples requires a verified
+DROID trajectory follower. The offline command opens neither DROID nor ZED.
 
 ## Camera backend
 

@@ -228,11 +228,8 @@ class DroidRobot:
             raise ValueError("Local cuRobo IK requires the station's ik configuration; see station.example.json")
         try:
             import torch
-            from curobo.config_io import load_yaml
-            from curobo.content import get_robot_configs_path
             from curobo.inverse_kinematics import InverseKinematics, InverseKinematicsCfg
             from curobo.types import DeviceCfg, GoalToolPose, JointState, Pose
-            from curobo._src.types.robot import RobotCfg
         except ImportError as exc:
             raise RuntimeError("Install DroidAuto's CUDA dependencies from environment.yml; "
                                "local IK requires CUDA PyTorch and cuRobo V2") from exc
@@ -243,56 +240,17 @@ class DroidRobot:
         if device.type != "cuda" or not torch.cuda.is_available():
             raise RuntimeError("cuRobo IK requires an available NVIDIA CUDA GPU; CPU fallback is disabled")
         if self._ik_solver is None:
-            from copy import deepcopy
-            names = [f"panda_joint{i}" for i in range(1, 8)]
-            lower = np.asarray(options["joint_lower_rad"], dtype=float)
-            upper = np.asarray(options["joint_upper_rad"], dtype=float)
-            margin = float(options["joint_margin_rad"])
-            if (lower.shape != (7,) or upper.shape != (7,) or
-                    not np.isfinite([lower, upper]).all() or not np.isfinite(margin) or margin < 0):
-                raise ValueError("IK needs seven finite lower/upper joint bounds and a nonnegative margin")
-            if np.any(lower + margin >= upper - margin):
-                raise ValueError("IK joint margin leaves an empty joint range")
-            if options["tool_frame"] != "panda_link8":
-                raise ValueError("DROID reports the panda_link8 flange; IK must target that same frame")
+            from ..curobo_trajectory import JOINT_NAMES, make_robot_model
+
             seeds = options["num_seeds"]
             if isinstance(seeds, bool) or not isinstance(seeds, int) or seeds < 1:
                 raise ValueError("ik.num_seeds must be a positive integer")
             for key in ("position_tolerance_m", "orientation_tolerance_rad"):
                 if not np.isfinite(options[key]) or options[key] <= 0:
                     raise ValueError(f"ik.{key} must be finite and positive")
-            robot_data = deepcopy(load_yaml(str(get_robot_configs_path() / options["robot_config"])))["robot_cfg"]
-            kin = robot_data["kinematics"]
-            kin["tool_frames"] = [options["tool_frame"]]
-            # The actual tool is a Robotiq. Keep the supplied Panda arm spheres,
-            # not fictitious Panda fingers/hand or an attached object.
-            links = [f"panda_link{i}" for i in range(8)]
-            kin["collision_link_names"] = links
-            kin["mesh_link_names"] = links
-            kin["extra_links"] = {}
-            kin["extra_collision_spheres"] = {}
-            kin["lock_joints"] = {}
-            kin["grasp_contact_link_names"] = []
-            for key in ("collision_spheres", "self_collision_buffer"):
-                kin[key] = {name: value for name, value in kin[key].items() if name in links}
-            kin["self_collision_ignore"] = {
-                name: [other for other in others if other in links]
-                for name, others in kin["self_collision_ignore"].items() if name in links
-            }
-            cspace = kin["cspace"]
-            indices = [cspace["joint_names"].index(name) for name in names]
-            for key in ("default_joint_position", "null_space_weight", "cspace_distance_weight"):
-                cspace[key] = [cspace[key][index] for index in indices]
-            cspace["joint_names"] = names
-            model = RobotCfg.create(robot_data, device_cfg=DeviceCfg(device=device, dtype=torch.float32))
+            device_cfg = DeviceCfg(device=device, dtype=torch.float32)
+            model = make_robot_model(options, device_cfg)
             bounds = model.kinematics.get_joint_limits()
-            if bounds.joint_names != names:
-                raise RuntimeError(f"Unexpected cuRobo joint order: {bounds.joint_names}")
-            configured = torch.tensor(np.stack((lower + margin, upper - margin)), device=device, dtype=torch.float32)
-            bounds.position[0].copy_(torch.maximum(bounds.position[0], configured[0]))
-            bounds.position[1].copy_(torch.minimum(bounds.position[1], configured[1]))
-            if torch.any(bounds.position[0] >= bounds.position[1]).item():
-                raise ValueError("Configured IK bounds do not overlap the robot model")
             scene = None
             camera_centers = options.get("auxiliary_camera_centers_m", {})
             if not isinstance(camera_centers, dict):
@@ -309,7 +267,7 @@ class DroidRobot:
                     meshes.append(Sphere(name=name, radius=0.100, pose=[*center.tolist(), 1, 0, 0, 0]).get_mesh())
                 scene = Scene(mesh=meshes)
             config = InverseKinematicsCfg.create(
-                robot=model, device_cfg=DeviceCfg(device=device, dtype=torch.float32),
+                robot=model, device_cfg=device_cfg,
                 num_seeds=seeds, self_collision_check=True, scene_model=scene,
                 position_tolerance=options["position_tolerance_m"],
                 orientation_tolerance=options["orientation_tolerance_rad"],
@@ -317,7 +275,7 @@ class DroidRobot:
             )
             self._ik_solver = InverseKinematics(config)
             self._ik_bounds = bounds.position.clone()
-            self._ik_joint_names = names
+            self._ik_joint_names = list(JOINT_NAMES)
             print(f"cuRobo IK on {torch.cuda.get_device_name(device)} ({device}); flange panda_link8; "
                   f"CUDA graphs {'enabled' if config.use_cuda_graph else 'disabled'}", flush=True)
         seed = np.asarray(self.read_state().joints if seed_joints is None else seed_joints, dtype=float)
