@@ -47,7 +47,8 @@ absolute base Z, raised as needed above pickup/place tool heights by the
 configured lift clearance. There is no scene collision model, trajectory optimizer,
 client-side interpolation or positional-error gate. These are endpoints;
 DROID's joint-space trajectory between them need not be Cartesian-straight.
-The first configured grasp is selected; automatic grasp optimization is absent.
+The IK planner uses the first configured grasp for which every transfer
+waypoint solves. If a candidate fails, it tries the next one before moving.
 
 Before each manipulation, cuRobo solves its endpoint poses on the configured CUDA GPU,
 with the station's joint bounds and Panda arm self-collision model. Solutions

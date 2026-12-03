@@ -29,7 +29,7 @@ from scene import SceneObject
 from scene.transforms import pose_error, pose_to_transform, transform
 from .planner import ResetPlan, ResetPlanner
 from .target_configuration import TargetConfiguration
-from .hardware.droid import DroidRobot
+from .hardware.droid import DroidRobot, IKUnreachableError
 
 if TYPE_CHECKING:
     from buffer import Buffer
@@ -301,28 +301,55 @@ class ResetManager:
             scan_options = {"tool_left_camera": transform(mount),
                             "left_right_camera": None if right is None else right["left_camera_eye"],
                             "scan_distance_m": options.get("scan_distance_m", 0.25)}
-        actions = self.planner.plan(self.objects, target_configuration,
-                                    buffer_pose=self.buffer.pose, current_tool_pose=current_tool_pose,
-                                    observation_tool_pose=observation_tool_pose, **scan_options)
         if solve_ik and self.robot is None:
             raise ValueError("Joint planning needs a robot backend with local cuRobo IK")
         seed = self.robot.read_state().joints if solve_ik else None
-        for action in actions:
-            if action["type"] == "move":
-                requested = transform(action["pose"])
-                clipped = DroidRobot._clip_cartesian_target(requested)
-                if not np.array_equal(requested, clipped):
-                    self._record("target_clipped", name=action["name"], object_id=action["object_id"],
-                                 requested_pose=requested.tolist(), applied_pose=clipped.tolist())
-                action["pose"] = clipped.tolist()
-                if solve_ik:
-                    self._record("ik_started", name=action["name"], object_id=action["object_id"],
-                                 target_pose=clipped.tolist(), seed_joints=seed.tolist())
-                    joints = self.robot.joint_target_for_pose(clipped, seed_joints=seed)
-                    action["joints"] = joints
-                    seed = np.asarray(joints, dtype=float)
-                    self._record("ik_solved", name=action["name"], object_id=action["object_id"],
-                                 **self.robot.last_ik)
+        actions = []
+        for object_id, buffer_target in target_configuration.poses.items():
+            if object_id not in self.objects:
+                raise KeyError(f"Unknown target object: {object_id}")
+            obj = self.objects[object_id]
+            grasp_count = len(obj.grasp_poses()) if solve_ik and not rescan_objects else 1
+            for grasp_index in range(grasp_count):
+                transfer = self.planner.plan_pick_place(
+                    obj, self.buffer.pose @ buffer_target, current_tool_pose=current_tool_pose,
+                    grasp_index=grasp_index, observation_tool_pose=observation_tool_pose, **scan_options,
+                )
+                # Each candidate starts from the same joints. Rejected plans never move the arm.
+                candidate_seed = seed
+                try:
+                    for action in transfer:
+                        if action["type"] != "move":
+                            continue
+                        requested = transform(action["pose"])
+                        clipped = DroidRobot._clip_cartesian_target(requested)
+                        if not np.array_equal(requested, clipped):
+                            self._record("target_clipped", name=action["name"], object_id=object_id,
+                                         requested_pose=requested.tolist(), applied_pose=clipped.tolist())
+                        action["pose"] = clipped.tolist()
+                        if solve_ik:
+                            self._record("ik_started", name=action["name"], object_id=object_id,
+                                         grasp_index=grasp_index, target_pose=clipped.tolist(),
+                                         seed_joints=candidate_seed.tolist())
+                            joints = self.robot.joint_target_for_pose(clipped, seed_joints=candidate_seed)
+                            action["joints"] = joints
+                            candidate_seed = np.asarray(joints, dtype=float)
+                            self._record("ik_solved", name=action["name"], object_id=object_id,
+                                         grasp_index=grasp_index, **self.robot.last_ik)
+                except IKUnreachableError as exc:
+                    self._record("ik_failed", name=action["name"], object_id=object_id,
+                                 grasp_index=grasp_index, reason=str(exc))
+                    if grasp_index == grasp_count - 1:
+                        raise IKUnreachableError(
+                            f"{object_id}, waypoint {action['name']} after {grasp_count} candidate(s): {exc}"
+                        ) from exc
+                    continue
+                break
+            actions.extend(transfer)
+            if rescan_objects:
+                break
+            seed = candidate_seed
+            current_tool_pose = transform(transfer[-1]["pose"])
         return actions
 
     def reset(self, target_configuration: TargetConfiguration, *, rescan_objects: bool | None = None,

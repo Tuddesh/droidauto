@@ -20,6 +20,10 @@ FLANGE_TO_CLOSED_FINGERTIP_M = 0.178
 GRIPPER_SETTLE_S = 2.5
 
 
+class IKUnreachableError(RuntimeError):
+    """The solver returned no feasible joint configuration for this target."""
+
+
 @dataclass
 class RobotState:
     tool_pose: np.ndarray
@@ -322,7 +326,9 @@ class DroidRobot:
                  (candidates >= self._ik_bounds[0]).all(dim=1) &
                  (candidates <= self._ik_bounds[1]).all(dim=1))
         if not valid.any().item():
-            raise RuntimeError("cuRobo found no feasible IK solution within the configured joint bounds; no command sent")
+            raise IKUnreachableError(
+                "cuRobo found no feasible IK solution within the configured joint bounds; no command sent"
+            )
         distance = ((candidates - current) ** 2).sum(dim=1).masked_fill(~valid, float("inf"))
         selected = int(distance.argmin().item())
         solution = candidates[selected]
