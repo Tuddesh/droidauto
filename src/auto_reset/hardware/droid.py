@@ -364,7 +364,7 @@ class DroidRobot:
         if cancel_event is not None and cancel_event.is_set():
             raise TrajectoryCancelled("Cancellation requested before trajectory playback")
         feedback = self.read_state(rpc_timeout_s=TRAJECTORY_RPC_TIMEOUT_S)
-        if (not feedback.command_successful or np.max(np.abs(feedback.joints - positions[0])) > TRAJECTORY_ENDPOINT_RAD
+        if (np.max(np.abs(feedback.joints - positions[0])) > TRAJECTORY_ENDPOINT_RAD
                 or np.max(np.abs(feedback.joint_velocities)) > 0.02):
             raise RuntimeError("Robot is not settled at the start of the planned trajectory")
         if len(times) == 1:
@@ -401,14 +401,16 @@ class DroidRobot:
                         raise TimeoutError(
                             f"DROID did not track trajectory sample {index - 1}/{len(times) - 1} ({limit}). "
                             f"Joint {joint + 1} error {errors[joint]:.4f} rad "
-                            f"(target {target[joint]:.4f}, measured {feedback.joints[joint]:.4f} rad)"
+                            f"(target {target[joint]:.4f}, measured {feedback.joints[joint]:.4f} rad). "
+                            f"prev_command_successful={feedback.command_successful}"
                         )
                     if now < earliest:
                         time.sleep(min(earliest - now, DROID_SETPOINT_PERIOD_S))
                         continue
                     feedback = self.read_state(rpc_timeout_s=min(TRAJECTORY_RPC_TIMEOUT_S, sample_deadline - now))
-                    if not feedback.command_successful:
-                        raise RuntimeError("DROID rejected a command during trajectory playback")
+                    # The pinned Franka client derives prev_command_successful
+                    # from a torque change between hardware ticks. It cannot
+                    # acknowledge a DROID setpoint.
                     error = np.max(np.abs(feedback.joints - target))
                     observed_at = time.monotonic()
                     if observed_at >= sample_deadline:
@@ -450,8 +452,7 @@ class DroidRobot:
                 # continue holding the last target it accepted.
                 try:
                     feedback = self.read_state(rpc_timeout_s=TRAJECTORY_RPC_TIMEOUT_S)
-                    if feedback.command_successful:
-                        self.command_joints(feedback.joints, blocking=False, rpc_timeout_s=TRAJECTORY_RPC_TIMEOUT_S)
+                    self.command_joints(feedback.joints, blocking=False, rpc_timeout_s=TRAJECTORY_RPC_TIMEOUT_S)
                 except Exception:
                     LOG.warning("Could not request an arm hold after interrupted trajectory playback", exc_info=True)
             raise
@@ -478,11 +479,12 @@ class DroidRobot:
 
     def wait_until_stopped(self, *, timeout_s: float = 60.0,
                            velocity_threshold_rad_s: float = 0.02,
-                           settle_s: float = 0.2) -> RobotState:
+                           settle_s: float = 0.2,
+                           check_command_status: bool = True) -> RobotState:
         """Wait for sustained low measured joint velocities, without endpoint gating.
 
-        DROID owns trajectory execution. This wait only establishes when to
-        send the next endpoint; it does not compare measured/commanded poses.
+        For standalone endpoint moves, optionally also check DROID's legacy
+        command-status flag. Camera captures only need stationary feedback.
         """
         if (not np.isfinite([timeout_s, velocity_threshold_rad_s, settle_s]).all()
                 or min(timeout_s, velocity_threshold_rad_s, settle_s) <= 0):
@@ -493,7 +495,7 @@ class DroidRobot:
             if np.max(np.abs(state.joint_velocities)) <= velocity_threshold_rad_s:
                 quiet_since = time.monotonic() if quiet_since is None else quiet_since
                 if time.monotonic() - quiet_since >= settle_s:
-                    if not state.command_successful:
+                    if check_command_status and not state.command_successful:
                         raise RuntimeError("DROID reports the previous command was unsuccessful")
                     return state
             else:

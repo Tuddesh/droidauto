@@ -172,7 +172,8 @@ class ResetManager:
             # Automatic base-frame composition needs live feedback around the
             # capture; a frozen pre-stop pose must not become a new calibration.
             self.robot.wait_until_stopped(timeout_s=self.motion_timeout_s,
-                                          settle_s=scan_settle_s, velocity_threshold_rad_s=scan_velocity)
+                                          settle_s=scan_settle_s, velocity_threshold_rad_s=scan_velocity,
+                                          check_command_status=False)
             self.camera.set_auto_exposure_roi(self.station_config.camera.get("auto_exposure_roi"))
             calibration = capture_calibration(self.station_config, self.robot, self.camera,
                                               review=self.station_config.camera.get("review_capture", False))
@@ -197,7 +198,8 @@ class ResetManager:
                     if self._cancel_requested.is_set():
                         raise ResetCancelled("Cancellation requested before object capture")
                     self.robot.wait_until_stopped(timeout_s=self.motion_timeout_s,
-                                                  settle_s=scan_settle_s, velocity_threshold_rad_s=scan_velocity)
+                                                  settle_s=scan_settle_s, velocity_threshold_rad_s=scan_velocity,
+                                                  check_command_status=False)
                     frames = []
                     for _ in range(capture_count):
                         if self._cancel_requested.is_set():
@@ -475,6 +477,7 @@ class ResetManager:
                 self.robot.wait_until_stopped(
                     timeout_s=self.motion_timeout_s, settle_s=options.get("scan_settle_s", 2.5),
                     velocity_threshold_rad_s=options.get("scan_velocity_threshold_rad_s", 0.005),
+                    check_command_status=False,
                 )
                 if self._cancel_requested.is_set():
                     raise ResetCancelled("Cancellation requested after homing")
