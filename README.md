@@ -25,8 +25,8 @@ pose and source image; subsequent resets reuse that fixed pose.
 - Configured grasps are **T_object_tool**, using DROID's actual reported tool
   frame. A top-grasp helper accepts a measured tool-to-gripping-point offset.
 - Reset planning uses cuRobo on the CUDA GPU to generate timed, collision-checked
-  paths for homing, scanning and transfers. DroidAuto streams the joint samples
-  through DROID and checks tracking before advancing.
+  paths for homing, scanning and transfers. DroidAuto uploads each complete
+  segment to Polymetis for 1 kHz playback and verifies measured arrival.
 - Each reset task first homes using `reset.home_joints_rad` and waits for the
   arm to settle. Scans start from home; the fixed buffer calibration is reused.
 - Reset execution repeats scene observation, target comparison and one
@@ -104,7 +104,8 @@ local station config. `--scan-buffer` replaces the saved buffer calibration.
 
 With the project's Conda environment active, launch the lab reset with
 `./scripts/reset_scene`. It uses the configured auxiliary-camera centers and
-the saved buffer pose.
+the saved buffer pose. Update an existing environment with
+`python -m pip install -e .` to install the Polymetis gRPC client dependencies.
 
 Plan without sending movement commands:
 

@@ -29,7 +29,8 @@ from scene import SceneObject
 from scene.transforms import pose_error, pose_to_transform, transform
 from .planner import ResetPlan, ResetPlanner
 from .target_configuration import TargetConfiguration
-from .hardware.droid import DroidRobot, IKUnreachableError, TrajectoryCancelled
+from .hardware.droid import DroidRobot, IKUnreachableError
+from .hardware.polymetis import PolymetisArm, TrajectoryCancelled
 from .curobo_trajectory import CuroboTrajectoryPlanner, TrajectoryUnreachable
 
 if TYPE_CHECKING:
@@ -423,6 +424,7 @@ class ResetManager:
                                object_placement_errors={}, failure_reason=None,
                                timing={"started_s": time.time()})
             trajectory_backend = None
+            arm = None
             try:
                 if self.robot is None:
                     raise ValueError("Reset execution needs a connected robot backend")
@@ -467,13 +469,14 @@ class ResetManager:
                 self._state["current_action"] = {"type": "move", "name": "home", "joints": home.tolist()}
                 self._record("reset_home_started", joints=home.tolist())
                 print("Planning the move home with cuRobo...", flush=True)
+                arm = PolymetisArm(self.robot.endpoint)
                 trajectory_buffer_pose = self.buffer.pose.copy()
                 trajectory_backend = CuroboTrajectoryPlanner(self.station_config, self.buffer)
                 home_actions = [{"type": "move", "name": "home"}]
                 self.planner.plan_trajectories(home_actions, trajectory_backend,
                                                start_joints=self.robot.read_state().joints, home_joints=home)
                 self._record("plan_created", stage="home", actions=home_actions)
-                self._execute(home_actions, timed=True)
+                self._execute(home_actions, arm=arm)
                 self.robot.wait_until_stopped(
                     timeout_s=self.motion_timeout_s, settle_s=options.get("scan_settle_s", 2.5),
                     velocity_threshold_rad_s=options.get("scan_velocity_threshold_rad_s", 0.005),
@@ -566,7 +569,7 @@ class ResetManager:
                     self._record("plan_created", stage="scan" if scan_pickup else "transfer", actions=actions)
                     if scan_pickup:
                         self._state["phase"] = "executing"
-                        self._execute(actions, timed=True)
+                        self._execute(actions, arm=arm)
                         self._state["phase"] = "planning"
                         actions = self.plan(target, rescan_objects=False, home_first=False,
                                             trajectory_start=self.robot.read_state().joints,
@@ -577,7 +580,7 @@ class ResetManager:
                     # must use a new scan of all task objects, never these old poses.
                     for key in self.target_configuration.poses:
                         self.objects[key].mark_unobserved()
-                    self._execute(actions, timed=True)
+                    self._execute(actions, arm=arm)
                     self._state["manipulations"] += 1
                     transfers[object_id] = transfers.get(object_id, 0) + 1
                     self._state["reobservations"] = 0
@@ -592,6 +595,8 @@ class ResetManager:
                 raise
             finally:
                 self._state["timing"]["execution_finished_s"] = time.time()
+                if arm is not None:
+                    arm.close()
                 if trajectory_backend is not None:
                     trajectory_backend.planner.destroy()
         finally:
@@ -601,28 +606,41 @@ class ResetManager:
         """Stop advancing through a trajectory or the next reset action."""
         self._cancel_requested.set()
 
-    def _execute(self, actions: ResetPlan, *, timed: bool = False) -> None:
+    def _execute(self, actions: ResetPlan, *, arm: PolymetisArm | None = None) -> None:
         """Execute a reset stage in order, waiting for motion before gripper actions."""
-        if timed and any(action["type"] == "move" and "trajectory" not in action for action in actions):
+        if arm is not None and any(action["type"] == "move" and "trajectory" not in action for action in actions):
             raise RuntimeError("Reset motion requires a timed cuRobo trajectory for every move")
+        if arm is None and any("trajectory" in action for action in actions):
+            raise RuntimeError("Timed reset motion requires the Polymetis arm backend")
+        groups = []
         for index, action in enumerate(actions):
+            if arm is not None and action["type"] == "move" and groups and groups[-1][-1][1]["type"] == "move":
+                groups[-1].append((index, action))
+            else:
+                groups.append([(index, action)])
+        for group in groups:
+            index, action = group[0]
             if self._cancel_requested.is_set():
                 raise ResetCancelled("Cancellation requested; no further commands sent")
-            trajectory = action.get("trajectory")
+            trajectories = [move["trajectory"] for _, move in group] if "trajectory" in action else []
             self._state["current_action"] = {
                 "index": index, **{key: value for key, value in action.items() if key != "trajectory"}
             }
-            if trajectory is not None:
-                self._state["current_action"]["trajectory_samples"] = len(trajectory["time_s"])
+            if trajectories:
+                self._state["current_action"]["trajectory_samples"] = 1 + sum(
+                    len(trajectory["time_s"]) - 1 for trajectory in trajectories
+                )
+                self._state["current_action"]["waypoints"] = [move["name"] for _, move in group]
             self._record("action_started", **self._state["current_action"])
             kind = action["type"]
             reached = {}
             if kind == "move":
-                if trajectory is not None:
-                    print(f"Following cuRobo {action['name']} trajectory ({len(trajectory['time_s'])} samples)...",
-                          flush=True)
-                    state = self.robot.follow_trajectory(trajectory, timeout_s=self.motion_timeout_s,
-                                                         cancel_event=self._cancel_requested)
+                if trajectories:
+                    last_move = group[-1][1]["name"]
+                    print(f"Running cuRobo on Polymetis through {last_move}...", flush=True)
+                    arm.follow_trajectory(trajectories, timeout_s=self.motion_timeout_s,
+                                          cancel_event=self._cancel_requested)
+                    state = self.robot.read_state()
                 else:
                     self.robot.command_joints(action["joints"], blocking=True)
                     self.robot.wait_until_stopped(timeout_s=self.motion_timeout_s)

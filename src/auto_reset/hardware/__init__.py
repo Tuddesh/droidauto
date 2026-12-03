@@ -1,7 +1,6 @@
-"""Existing concrete DROID and ZED adapters, separate from reset orchestration.
+"""Concrete DROID, Polymetis and ZED adapters, separate from reset orchestration.
 
-Importing these classes does not connect hardware. Driver abstractions will be
-introduced if an actual second backend requires them.
+Importing these modules does not connect hardware.
 """
 
 from .droid import DroidRobot, RobotState

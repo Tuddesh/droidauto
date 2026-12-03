@@ -7,12 +7,13 @@ DroidAuto client on the control PC
     ├── ZED camera acquisition
     ├── scene/reset framework
     ├── cuRobo motion planning on the local CUDA GPU
-    └── ZeroRPC → DROID server on NUC → Polymetis → Franka and gripper
+    ├── ZeroRPC → DROID server on NUC → controller startup, state and gripper
+    └── gRPC → Polymetis on NUC → timed Franka arm motion
 ```
 
-DroidAuto communicates directly with the existing ZeroRPC service. It does
-not require ROS or Patrik's Python environment. Camera images are acquired
-locally on the control PC, independently of robot-state RPCs.
+DroidAuto uses the existing ZeroRPC and Polymetis services from the project's
+Conda environment. Camera images are acquired locally on the control PC,
+independently of robot-state RPCs.
 
 The lab configuration uses these addresses:
 
@@ -20,6 +21,7 @@ The lab configuration uses these addresses:
 | --- | --- |
 | Control PC | `192.168.88.13` |
 | NUC DROID service | `tcp://192.168.88.12:4242` |
+| NUC Polymetis arm service | `192.168.88.12:50051` |
 | Franka controller | `192.168.88.11` |
 
 The station example selects wrist camera serial `14301071`. Network/camera
@@ -35,7 +37,6 @@ The backend provides:
 - explicit `initialize()` controller startup;
 - `read_state()`, `require_stationary()` and `read_calibration_pose()`;
 - `joint_target_for_pose()`, `command_pose()` and `command_joints()`;
-- `follow_trajectory()` for timed joint samples and tracking feedback;
 - blocking `open_gripper()` / `close_gripper()`, `read_gripper_position()` and
   `wait_until_stopped()`.
 
@@ -96,13 +97,14 @@ before sending its commands. The transfer starts from fresh feedback after the
 close-up. A saved buffer calibration is required before homing. Use the station's
 `ik.auxiliary_camera_centers_m` map or pass `--aux-camera-calibration PATH`.
 
-Playback sends each successive planned sample through nonblocking
-`update_joints`. It paces the stream to DROID's 15 Hz command rate and waits
-for fresh tracking feedback before advancing. Gripper actions follow verified
-arrival. On cancellation or tracking failure, playback requests a hold if fresh
-feedback is available. If connectivity is lost, the controller can retain its
-last setpoint. DROID exposes no buffered trajectory or remote stop through
-this interface.
+`PolymetisArm` uploads the full position and velocity reference in one
+`SetController` call per uninterrupted motion. Adjacent moves share the
+same episode until a scan or gripper action. The policy tracks those samples at 1 kHz
+using the station's joint PD gains. It finishes after settling at the target
+or terminates on excessive tracking error. DroidAuto observes the episode
+and verifies joint state before a gripper action. Cancellation requests
+termination of the reset's active episode. If connectivity drops, the
+finite policy continues on the controller until arrival or a tracking fault.
 
 ## Current integration limitations
 
@@ -117,9 +119,8 @@ this interface.
 - A blocking command may remain pending after an interrupted move. The client
   cannot recover an unresponsive RPC server through another RPC call, and it
   does not restart the NUC service automatically.
-- The adapter has no hardware-client limit metadata query or robot-side
-  cancellation API. Configured bounds must match the NUC deployment. When
-  feedback stalls, playback can refresh its outstanding setpoint once.
+- Configured cuRobo joint bounds must match the NUC deployment. The
+  standalone DROID endpoint commands lack a robot-side cancellation API.
 - A reachable TCP port does not establish that robot feedback is live.
 - The camera-to-tool mounting frame must match the backend's reported tool
   frame; a transform measured against a different Franka end-effector frame

@@ -12,12 +12,13 @@ import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
 from scene.transforms import pose_error, transform
+from .hardware.polymetis import CONTROLLER_HZ
 
 
 JOINT_NAMES = tuple(f"panda_joint{i}" for i in range(1, 8))
 PAYLOAD_LINK = "attached_object"
 TOOL_LINK = "droid_tool"
-SAMPLE_PERIOD_S = 0.02
+SAMPLE_PERIOD_S = 1 / CONTROLLER_HZ
 CARTESIAN_PATH_TOLERANCE = (0.005, 0.03)
 
 
@@ -276,7 +277,8 @@ class CuroboTrajectoryPlanner:
         if goal_joints is not None:
             goal_state = self.joint_state(goal_joints)
             if np.allclose(start, goal_joints, rtol=0, atol=1e-6):
-                return {"time_s": [0.0], "joint_positions_rad": [np.asarray(start).tolist()]}
+                return {"time_s": [0.0], "joint_positions_rad": [np.asarray(start).tolist()],
+                        "joint_velocities_rad_s": [[0.0] * len(JOINT_NAMES)]}
             self.validate_samples(goal_state.position)
             result = self.planner.plan_cspace(goal_state, state)
         else:
@@ -284,7 +286,8 @@ class CuroboTrajectoryPlanner:
             start_pose = self.tool_pose(start)
             distance, angle = pose_error(start_pose, transform(goal_pose))
             if distance < 1e-6 and angle < 1e-6:
-                return {"time_s": [0.0], "joint_positions_rad": [np.asarray(start).tolist()]}
+                return {"time_s": [0.0], "joint_positions_rad": [np.asarray(start).tolist()],
+                        "joint_velocities_rad_s": [[0.0] * len(JOINT_NAMES)]}
             pose = Pose(position=self.device.to_device([xyz]), quaternion=self.device.to_device([wxyz]))
             goal = GoalToolPose.from_poses({self.options["tool_frame"]: pose}, num_goalset=1)
             result = None
@@ -347,7 +350,8 @@ class CuroboTrajectoryPlanner:
         if (len(times) < 2 or not np.isfinite(times).all() or (np.diff(times) <= 0).any()
                 or times[-1] - times[-2] > SAMPLE_PERIOD_S + 1e-5):
             raise TrajectoryUnreachable("cuRobo returned inconsistent trajectory timing")
-        return {"time_s": times.tolist(), "joint_positions_rad": positions.cpu().tolist()}
+        return {"time_s": times.tolist(), "joint_positions_rad": positions.cpu().tolist(),
+                "joint_velocities_rad_s": samples.velocity.reshape(-1, 7).cpu().tolist()}
 
     def validate_samples(self, positions):
         """Check joint bounds and collision constraints at samples and their midpoints."""
