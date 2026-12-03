@@ -1,5 +1,5 @@
 {
-  "description": "Reset station for a 33 mm cube and a rim-grasped bowl. Grasps use the 167 mm flange-to-grasp offset. Bowl tool X is radial; confirm that it matches the gripper closing axis before execution.",
+  "description": "Reset station for a 33 mm cube and a rim-grasped bowl. Grasps use the 167 mm flange-to-grasp offset. Bowl grasps align the tool Y closing axis across the rim.",
   "robot_endpoint": "tcp://192.168.88.12:4242",
   "calibration_file": "../runs/calibration/buffer.json",
   "log_directory": "../runs/reset",
@@ -132,10 +132,10 @@
         ]
       },
       "grasps": [
-        [0.05237490, 0.0175, 0.226, 3.141592653589793, 0, 0.36061840],
-        [-0.0175, 0.05813269, 0.226, 3.141592653589793, 0, 1.72755413],
-        [-0.07029236, -0.0175, 0.226, 3.141592653589793, 0, -2.94633217],
-        [0.0175, -0.06399416, 0.226, 3.141592653589793, 0, -1.16934096]
+        [0.05237490, 0.0175, 0.226, 3.141592653589793, 0, 1.93141473],
+        [-0.0175, 0.05813269, 0.226, 3.141592653589793, 0, -2.98483485],
+        [-0.07029236, -0.0175, 0.226, 3.141592653589793, 0, -1.37553584],
+        [0.0175, -0.06399416, 0.226, 3.141592653589793, 0, 0.40145537]
       ]
     }
   ],

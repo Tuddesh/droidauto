@@ -47,9 +47,8 @@ is `marker_plane_z_m - support_z_m` above the support surface.
 | `bowl-36` (`object`) | Origin at the support plane directly below the 35 mm DICT_4X4_50 / 36 marker, 4 mm above that plane | Four points 10 mm below the upper edge of the 128 mm rim. |
 
 The fitted rim center is at XY (−7.51, −5.08) mm relative to the marker center.
-Each grasp is 55 mm above the marker, with tool X along the local radius.
-Flange poses include the 167 mm tool offset. Confirm tool X matches the
-physical gripper's closing axis.
+Each grasp is 55 mm above the marker, with the tool Y closing axis along
+the local radius. Flange poses include the 167 mm tool offset.
 
 [The target example](../../configs/reset.example.json) puts `cube-7` in cell
 (1,3), and centers `bowl-36` on the 2×2 region beginning at (4,1). Explicit
