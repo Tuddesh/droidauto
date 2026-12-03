@@ -9,7 +9,7 @@ and `buffer` live directly under `src/`. The application entry point is
 | Area | Current state |
 | --- | --- |
 | Physical data | Identity, dimensions, copied observed poses, named frames and timestamps. |
-| Objects | SceneObject owns marker mounts and explicit grasps; Cube retains top-face shortcuts. Example: 33 mm cube / ID 7 and rim-grasped bowl / ID 36, both DICT_4X4_50. |
+| Objects | SceneObject owns marker mounts and explicit grasps; Cube retains top-face shortcuts. Example: 33 mm cube / ID 8 and rim-grasped bowl / ID 36, both DICT_4X4_50. |
 | Grasp geometry | Explicit object/tool transforms or a downward top grasp from a measured tool offset. |
 | Targets | Buffer-relative poses and cell regions; BufferItem footprints reserve multiple cells and permit explicit overhang. |
 | Planning | Pick/place endpoints; CUDA cuRobo IK with configured joint bounds and arm self-collision; no scene/path collision planner or grasp search. |

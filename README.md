@@ -13,7 +13,7 @@ pose and source image; subsequent resets reuse that fixed pose.
 
 - Objects share marker mounts and explicit grasps through `SceneObject`;
   `Cube` retains its top-grasp shortcut. The example defines a **33 mm cube**
-  (DICT_4X4_50 / **7**, 25 mm marker) and a **bowl** (DICT_4X4_50 / **36**,
+  (DICT_4X4_50 / **8**, 25 mm marker) and a **bowl** (DICT_4X4_50 / **36**,
   35 mm marker, 4 mm above its underside).
 - Camera and supplied observations use the **robot base frame**.
 - `planar_scene` fixes the table at base Z = **−40 mm**, buffer support at

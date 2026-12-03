@@ -43,7 +43,7 @@ is `marker_plane_z_m - support_z_m` above the support surface.
 
 | Object | Geometry and marker | Grasp |
 | --- | --- | --- |
-| `cube-7` (`cube`) | 33 mm cube; centered 25 mm DICT_4X4_50 / 7 top marker | Downward grasp at geometric center; marker/edge alignment assumed 0°. |
+| `cube-7` (`cube`) | 33 mm cube; centered 25 mm DICT_4X4_50 / 8 top marker | Downward grasp at geometric center; marker/edge alignment assumed 0°. |
 | `bowl-36` (`object`) | Origin at the support plane directly below the 35 mm DICT_4X4_50 / 36 marker, 4 mm above that plane | Four points 10 mm below the upper edge of the 128 mm rim. |
 
 The fitted rim center is at XY (−7.51, −5.08) mm relative to the marker center.
