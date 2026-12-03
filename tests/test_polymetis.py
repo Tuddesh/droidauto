@@ -28,6 +28,7 @@ class PolymetisTests(unittest.TestCase):
         self.cancel_calls = 0
         self.cancel_event = Event()
         self.tracking_error = 0.0
+        self.final_error = 0.0
         self.cancel_on_upload = False
         self.server = grpc.server(ThreadPoolExecutor(max_workers=2))
         methods = {
@@ -96,11 +97,13 @@ class PolymetisTests(unittest.TestCase):
         planned, velocities = (np.concatenate([np.asarray(segment[key])[int(i > 0):]
                                               for i, segment in enumerate(self.trajectories)])
                                for key in ("joint_positions_rad", "joint_velocities_rad_s"))
-        for tick in range(len(planned) + 200):
+        for tick in range(len(planned) + 2 * CONTROLLER_HZ):
             index = min(tick, len(planned) - 1)
             q, dq = planned[index], velocities[index]
             if tick == 6:
                 q = q + self.tracking_error
+            if index == len(planned) - 1:
+                q = q + self.final_error
             state = {"joint_positions": self.torch.tensor(q, dtype=self.torch.float32),
                      "joint_velocities": self.torch.tensor(dq, dtype=self.torch.float32)}
             policy(state)
@@ -134,6 +137,16 @@ class PolymetisTests(unittest.TestCase):
         self.tracking_error = 0.075
         self.arm.follow_trajectory(self.trajectories, timeout_s=2.0)
         np.testing.assert_array_equal(self.position, self.trajectory["joint_positions_rad"][-1])
+
+    def test_arrival_accepts_a_settled_004_rad_offset(self):
+        self.final_error = 0.04
+        self.arm.follow_trajectory(self.trajectories, timeout_s=3.0)
+        np.testing.assert_allclose(self.position, self.trajectory["joint_positions_rad"][-1] + 0.04)
+
+    def test_arrival_rejects_a_settled_006_rad_offset(self):
+        self.final_error = 0.06
+        with self.assertRaisesRegex(RuntimeError, r"ended before the arm settled.*0\.0600 rad"):
+            self.arm.follow_trajectory(self.trajectories, timeout_s=3.0)
 
     def test_cancellation_terminates_only_the_uploaded_episode(self):
         self.cancel_on_upload = True
