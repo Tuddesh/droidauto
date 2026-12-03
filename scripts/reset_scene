@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Launch the lab reset with the saved calibration and UTF-8 CUDA source reads.
+set -euo pipefail
+
+cd -- "$(dirname -- "$0")/.."
+exec python -X utf8 -m auto_reset --config configs/station.example.json \
+    --initialize-controllers --detect-objects --execute --review-buffer "$@"

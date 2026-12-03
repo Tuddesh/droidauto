@@ -102,6 +102,10 @@ height and transit height before a physical transfer.
 Buffer detection requires the measured wrist-camera mounting transform in the
 local station config. `--scan-buffer` replaces the saved buffer calibration.
 
+With the project's Conda environment active, launch the lab reset with
+`./scripts/reset_scene`. It uses the configured auxiliary-camera centers and
+the saved buffer pose.
+
 Plan without sending movement commands:
 
 ```bash
