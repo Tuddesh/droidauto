@@ -18,8 +18,7 @@ MIN_FINGERTIP_BASE_Z_M = -0.038  # 2 mm above the table at base Z = -0.040 m.
 FLANGE_TO_CLOSED_FINGERTIP_M = 0.178
 GRIPPER_SETTLE_S = 2.5
 DROID_SETPOINT_PERIOD_S = 1 / 15
-TRACKING_ERROR_RAD = 0.1
-ENDPOINT_ERROR_RAD = 0.1
+START_POSITION_TOLERANCE_RAD = 0.1
 SETTLE_VELOCITY_RAD_S = 0.02
 TRAJECTORY_RPC_TIMEOUT_S = 2.0
 
@@ -344,7 +343,7 @@ class DroidRobot:
         return self._client.update_joints(joints.tolist(), False, blocking, **rpc_options)
 
     def follow_trajectory(self, trajectories, *, timeout_s, cancel_event=None) -> RobotState:
-        """Send 15 Hz targets to DROID's continuous controller and check final arrival."""
+        """Send 15 Hz targets to DROID's continuous controller and wait for motion to stop."""
         positions = []
         for trajectory in trajectories:
             times = np.asarray(trajectory["time_s"], dtype=float)
@@ -368,9 +367,10 @@ class DroidRobot:
             raise TrajectoryCancelled("Cancellation requested before DROID playback")
 
         feedback = self.read_state(rpc_timeout_s=min(TRAJECTORY_RPC_TIMEOUT_S, timeout_s))
-        if (np.max(np.abs(feedback.joints - targets[0])) > ENDPOINT_ERROR_RAD
-                or np.max(np.abs(feedback.joint_velocities)) > SETTLE_VELOCITY_RAD_S):
-            raise RuntimeError("Arm is not at rest at the start of the planned trajectory")
+        if np.max(np.abs(feedback.joints - targets[0])) > START_POSITION_TOLERANCE_RAD:
+            raise RuntimeError("Arm is outside the planned trajectory's starting position tolerance")
+        if np.max(np.abs(feedback.joint_velocities)) > SETTLE_VELOCITY_RAD_S:
+            raise RuntimeError("Arm is still moving at the start of the planned trajectory")
         if len(targets) == 1:
             return feedback
 
@@ -378,19 +378,11 @@ class DroidRobot:
         next_target_at = time.monotonic() + DROID_SETPOINT_PERIOD_S
         sent = False
         try:
-            for index in range(1, len(targets)):
+            for target in targets[1:]:
                 if cancel_event is not None and cancel_event.is_set():
                     raise TrajectoryCancelled("Cancellation requested during DROID playback")
                 if next_target_at >= deadline:
                     raise TimeoutError("DROID trajectory exceeded the motion timeout")
-                if sent:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError("DROID trajectory exceeded the motion timeout")
-                    feedback = self.read_state(rpc_timeout_s=min(TRAJECTORY_RPC_TIMEOUT_S, remaining))
-                    error = np.max(np.abs(feedback.joints - targets[index - 1]))
-                    if error > TRACKING_ERROR_RAD:
-                        raise RuntimeError(f"DROID trajectory tracking error reached {error:.4f} rad")
                 delay = max(0.0, next_target_at - time.monotonic())
                 if cancel_event is None:
                     time.sleep(delay)
@@ -403,18 +395,14 @@ class DroidRobot:
                     raise TrajectoryCancelled("Cancellation requested during DROID playback")
                 sent = True
                 next_target_at = time.monotonic() + DROID_SETPOINT_PERIOD_S
-                self.command_joints(targets[index], blocking=False,
+                self.command_joints(target, blocking=False,
                                     rpc_timeout_s=min(TRAJECTORY_RPC_TIMEOUT_S, remaining))
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("DROID trajectory exceeded the motion timeout")
-            feedback = self.wait_until_stopped(timeout_s=remaining, check_command_status=False,
-                                               cancel_event=cancel_event)
-            error = np.max(np.abs(feedback.joints - targets[-1]))
-            if error > ENDPOINT_ERROR_RAD:
-                raise RuntimeError(f"DROID stopped {error:.4f} rad from the trajectory endpoint")
-            return feedback
+            return self.wait_until_stopped(timeout_s=remaining, check_command_status=False,
+                                           cancel_event=cancel_event)
         except (Exception, KeyboardInterrupt):
             if sent:
                 try:

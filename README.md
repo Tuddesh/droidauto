@@ -26,7 +26,7 @@ pose and source image; subsequent resets reuse that fixed pose.
   frame. A top-grasp helper accepts a measured tool-to-gripping-point offset.
 - cuRobo plans collision-checked paths for homing, scanning and transfers on
   CUDA. DroidAuto samples each path at 15 Hz and sends continuous joint
-  targets through DROID. It checks measured arrival before a scan or grasp.
+  targets through DROID. It waits for the arm to stop before a scan or gripper action.
 - Each reset task first homes using `reset.home_joints_rad` and waits for the
   arm to settle. Scans start from home; the fixed buffer calibration is reused.
 - Reset execution repeats scene observation, target comparison and one

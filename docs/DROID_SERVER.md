@@ -99,8 +99,8 @@ cuRobo checks the dense plan and the joint-space paths between successive
 15 Hz targets. Adjacent moves share a continuous stream up to the next
 camera scan or gripper action. Each command calls `update_joints` with
 `blocking=False`, and targets advance on the playback clock. DroidAuto
-monitors tracking during playback and checks settling and arrival after the
-last target. Cancellation stops new targets and requests a hold at the
+checks joint velocities after the last target to confirm the arm has stopped.
+Cancellation stops new targets and requests a hold at the
 measured joints when feedback is available. If connectivity drops, DROID
 can continue tracking the last target it received.
 

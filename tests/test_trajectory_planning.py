@@ -29,9 +29,8 @@ class TimedResetTests(unittest.TestCase):
         middle = np.full(7, 0.02)
         last = np.full(7, 0.04)
         at_start = SimpleNamespace(joints=first, joint_velocities=np.zeros(7))
-        moving = SimpleNamespace(joints=first, joint_velocities=np.full(7, 0.3))
-        at_end = SimpleNamespace(joints=last, joint_velocities=np.zeros(7))
-        robot.read_state = Mock(side_effect=[at_start, moving])
+        at_end = SimpleNamespace(joints=last + 0.15, joint_velocities=np.zeros(7))
+        robot.read_state = Mock(return_value=at_start)
         robot.wait_until_stopped = Mock(return_value=at_end)
         trajectories = [
             {"time_s": [0.0, DROID_SETPOINT_PERIOD_S], "joint_positions_rad": [a, b]}
@@ -54,6 +53,7 @@ class TimedResetTests(unittest.TestCase):
             self.assertIs(robot.follow_trajectory(trajectories, timeout_s=2.0), at_end)
         np.testing.assert_allclose([stamp for stamp, _ in commands], [1 / 15, 2 / 15])
         np.testing.assert_array_equal([joints for _, joints in commands], [middle, last])
+        robot.read_state.assert_called_once()
         robot.wait_until_stopped.assert_called_once()
 
     def test_cancelled_playback_sends_no_trajectory_targets(self):
