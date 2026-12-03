@@ -20,7 +20,8 @@ FLANGE_TO_CLOSED_FINGERTIP_M = 0.178
 GRIPPER_SETTLE_S = 2.5
 DROID_SETPOINT_PERIOD_S = 1 / 15
 TRAJECTORY_RPC_TIMEOUT_S = 0.3
-TRAJECTORY_SAMPLE_TIMEOUT_S = 0.6
+TRAJECTORY_STALL_TIMEOUT_S = 2.0
+TRAJECTORY_PROGRESS_RAD = 0.002
 TRAJECTORY_TRACKING_RAD = 0.025
 TRAJECTORY_ENDPOINT_RAD = 0.008
 
@@ -381,14 +382,22 @@ class DroidRobot:
                 interval = DROID_SETPOINT_PERIOD_S if final else max(times[index] - times[index - 1],
                                                                      DROID_SETPOINT_PERIOD_S)
                 earliest = last_sent_at + interval
-                sample_deadline = min(deadline, earliest + (2.0 if final else TRAJECTORY_SAMPLE_TIMEOUT_S))
+                sample_deadline = min(deadline, earliest + TRAJECTORY_STALL_TIMEOUT_S)
+                best_error = float("inf")
                 settled_at = None
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
                         raise TrajectoryCancelled("Cancellation requested during trajectory playback")
                     now = time.monotonic()
                     if now >= sample_deadline:
-                        raise TimeoutError(f"DROID did not track trajectory sample {index - 1}/{len(times) - 1}")
+                        errors = np.abs(feedback.joints - target)
+                        joint = int(errors.argmax())
+                        limit = "motion timeout" if now >= deadline else "tracking stalled"
+                        raise TimeoutError(
+                            f"DROID did not track trajectory sample {index - 1}/{len(times) - 1} ({limit}). "
+                            f"Joint {joint + 1} error {errors[joint]:.4f} rad "
+                            f"(target {target[joint]:.4f}, measured {feedback.joints[joint]:.4f} rad)"
+                        )
                     if now < earliest:
                         time.sleep(min(earliest - now, DROID_SETPOINT_PERIOD_S))
                         continue
@@ -396,11 +405,17 @@ class DroidRobot:
                     if not feedback.command_successful:
                         raise RuntimeError("DROID rejected a command during trajectory playback")
                     error = np.max(np.abs(feedback.joints - target))
+                    observed_at = time.monotonic()
+                    if observed_at >= sample_deadline:
+                        continue
+                    if best_error - error >= TRAJECTORY_PROGRESS_RAD:
+                        best_error = error
+                        sample_deadline = min(deadline, observed_at + TRAJECTORY_STALL_TIMEOUT_S)
                     if not final and error <= TRAJECTORY_TRACKING_RAD:
                         break
                     if final and error <= TRAJECTORY_ENDPOINT_RAD and np.max(np.abs(feedback.joint_velocities)) <= 0.02:
-                        settled_at = time.monotonic() if settled_at is None else settled_at
-                        if time.monotonic() - settled_at >= 0.2:
+                        settled_at = observed_at if settled_at is None else settled_at
+                        if observed_at - settled_at >= 0.2:
                             return feedback
                     else:
                         settled_at = None

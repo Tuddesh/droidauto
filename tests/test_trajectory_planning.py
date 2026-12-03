@@ -65,12 +65,43 @@ class TimedResetTests(unittest.TestCase):
 
         with (patch("auto_reset.hardware.droid.time.monotonic", lambda: clock[0]),
               patch("auto_reset.hardware.droid.time.sleep", wait)):
-            with self.assertRaisesRegex(TimeoutError, "did not track"):
+            with self.assertRaisesRegex(TimeoutError, r"tracking stalled.*Joint 1 error 0\.0300.*measured 0\.0000"):
                 robot.follow_trajectory({"time_s": [0.0, 0.02, 0.04], "joint_positions_rad": joint_path},
-                                        timeout_s=2.0)
+                                        timeout_s=5.0)
         commands = robot._client.update_joints.call_args_list
         self.assertEqual([call.args for call in commands], [(joint_path[1], False, False),
                                                            (joint_path[0], False, False)])
+
+    def test_slow_tracking_can_continue_when_error_is_decreasing(self):
+        joint_path = [[value] * 7 for value in (0.0, 0.080, 0.100)]
+        robot = DroidRobot(client=Mock())
+        clock = [0.0]
+        command_times = []
+
+        def wait(seconds):
+            clock[0] += seconds
+
+        def send(joints, velocity, blocking, **options):
+            command_times.append(clock[0])
+
+        def feedback(**options):
+            if not command_times:
+                position = 0.0
+            elif len(command_times) == 1:
+                position = min(0.080, max(0.0, clock[0] - command_times[0] - 0.8) * 0.02)
+            else:
+                position = 0.100
+            return SimpleNamespace(joints=np.full(7, position), joint_velocities=np.zeros(7),
+                                   command_successful=True)
+
+        robot._client.update_joints.side_effect = send
+        robot.read_state = Mock(side_effect=feedback)
+        with (patch("auto_reset.hardware.droid.time.monotonic", lambda: clock[0]),
+              patch("auto_reset.hardware.droid.time.sleep", wait)):
+            end = robot.follow_trajectory({"time_s": [0.0, 0.02, 0.04], "joint_positions_rad": joint_path},
+                                          timeout_s=6.0)
+        self.assertGreater(command_times[1] - command_times[0], 3.0)
+        np.testing.assert_array_equal(end.joints, joint_path[-1])
 
     def test_cancellation_prevents_trajectory_commands(self):
         event = Event()
