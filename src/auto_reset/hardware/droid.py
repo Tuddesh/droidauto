@@ -22,7 +22,7 @@ DROID_SETPOINT_PERIOD_S = 1 / 15
 TRAJECTORY_RPC_TIMEOUT_S = 0.3
 TRAJECTORY_STALL_TIMEOUT_S = 2.0
 TRAJECTORY_PROGRESS_RAD = 0.002
-TRAJECTORY_TRACKING_RAD = 0.025
+TRAJECTORY_TRACKING_RAD = 0.05
 TRAJECTORY_ENDPOINT_RAD = 0.008
 
 
@@ -383,6 +383,9 @@ class DroidRobot:
                                                                      DROID_SETPOINT_PERIOD_S)
                 earliest = last_sent_at + interval
                 sample_deadline = min(deadline, earliest + TRAJECTORY_STALL_TIMEOUT_S)
+                retry_at = earliest + TRAJECTORY_STALL_TIMEOUT_S / 2
+                retry_pending = index > 1
+                tolerance = TRAJECTORY_ENDPOINT_RAD if final else TRAJECTORY_TRACKING_RAD
                 best_error = float("inf")
                 settled_at = None
                 while True:
@@ -393,6 +396,8 @@ class DroidRobot:
                         errors = np.abs(feedback.joints - target)
                         joint = int(errors.argmax())
                         limit = "motion timeout" if now >= deadline else "tracking stalled"
+                        if index > 1 and not retry_pending:
+                            limit += " after resending the setpoint"
                         raise TimeoutError(
                             f"DROID did not track trajectory sample {index - 1}/{len(times) - 1} ({limit}). "
                             f"Joint {joint + 1} error {errors[joint]:.4f} rad "
@@ -411,14 +416,24 @@ class DroidRobot:
                     if best_error - error >= TRAJECTORY_PROGRESS_RAD:
                         best_error = error
                         sample_deadline = min(deadline, observed_at + TRAJECTORY_STALL_TIMEOUT_S)
-                    if not final and error <= TRAJECTORY_TRACKING_RAD:
+                        retry_at = observed_at + TRAJECTORY_STALL_TIMEOUT_S / 2
+                    if not final and error <= tolerance:
                         break
-                    if final and error <= TRAJECTORY_ENDPOINT_RAD and np.max(np.abs(feedback.joint_velocities)) <= 0.02:
+                    if final and error <= tolerance and np.max(np.abs(feedback.joint_velocities)) <= 0.02:
                         settled_at = observed_at if settled_at is None else settled_at
                         if observed_at - settled_at >= 0.2:
                             return feedback
                     else:
                         settled_at = None
+                    if retry_pending and observed_at >= retry_at and error > tolerance:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise TrajectoryCancelled("Cancellation requested during trajectory playback")
+                        # The server schedules setpoint updates asynchronously.
+                        # Refresh only the outstanding target, keeping the same deadline.
+                        self.command_joints(target, blocking=False,
+                                            rpc_timeout_s=min(TRAJECTORY_RPC_TIMEOUT_S, sample_deadline - observed_at))
+                        retry_pending = False
+                        earliest = observed_at + DROID_SETPOINT_PERIOD_S
                     time.sleep(DROID_SETPOINT_PERIOD_S / 2)
                 if cancel_event is not None and cancel_event.is_set():
                     raise TrajectoryCancelled("Cancellation requested during trajectory playback")

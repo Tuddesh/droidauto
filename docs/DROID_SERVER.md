@@ -118,8 +118,8 @@ this interface.
   cannot recover an unresponsive RPC server through another RPC call, and it
   does not restart the NUC service automatically.
 - The adapter has no hardware-client limit metadata query or robot-side
-  cancellation API. Configured bounds must match the NUC deployment; motion
-  commands are not automatically retried.
+  cancellation API. Configured bounds must match the NUC deployment. When
+  feedback stalls, playback can refresh its outstanding setpoint once.
 - A reachable TCP port does not establish that robot feedback is live.
 - The camera-to-tool mounting frame must match the backend's reported tool
   frame; a transform measured against a different Franka end-effector frame

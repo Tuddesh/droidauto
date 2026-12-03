@@ -53,7 +53,7 @@ class TimedResetTests(unittest.TestCase):
         np.testing.assert_array_equal(end.joints, joint_path[-1])
 
     def test_lost_tracking_holds_and_never_sends_later_samples(self):
-        joint_path = [[value] * 7 for value in (0.0, 0.030, 0.060)]
+        joint_path = [[value] * 7 for value in (0.0, 0.060, 0.080)]
         robot = DroidRobot(client=Mock())
         clock = [0.0]
         robot.read_state = Mock(return_value=SimpleNamespace(
@@ -65,15 +65,48 @@ class TimedResetTests(unittest.TestCase):
 
         with (patch("auto_reset.hardware.droid.time.monotonic", lambda: clock[0]),
               patch("auto_reset.hardware.droid.time.sleep", wait)):
-            with self.assertRaisesRegex(TimeoutError, r"tracking stalled.*Joint 1 error 0\.0300.*measured 0\.0000"):
+            with self.assertRaisesRegex(TimeoutError, r"tracking stalled.*Joint 1 error 0\.0600.*measured 0\.0000"):
                 robot.follow_trajectory({"time_s": [0.0, 0.02, 0.04], "joint_positions_rad": joint_path},
                                         timeout_s=5.0)
         commands = robot._client.update_joints.call_args_list
         self.assertEqual([call.args for call in commands], [(joint_path[1], False, False),
+                                                           (joint_path[1], False, False),
                                                            (joint_path[0], False, False)])
 
+    def test_missed_setpoint_retries_before_advancing(self):
+        joint_path = [[value] * 7 for value in (0.0, 0.060, 0.080)]
+        robot = DroidRobot(client=Mock())
+        clock = [0.0]
+        measured_joints = joint_path[0]
+        sent = []
+        send_times = []
+
+        def wait(seconds):
+            clock[0] += seconds
+
+        def send(joints, velocity, blocking, **options):
+            nonlocal measured_joints
+            sent.append(joints)
+            send_times.append(clock[0])
+            if len(sent) > 1:
+                measured_joints = joints
+
+        def feedback(**options):
+            return SimpleNamespace(joints=np.asarray(measured_joints), joint_velocities=np.zeros(7),
+                                   command_successful=True)
+
+        robot._client.update_joints.side_effect = send
+        robot.read_state = Mock(side_effect=feedback)
+        with (patch("auto_reset.hardware.droid.time.monotonic", lambda: clock[0]),
+              patch("auto_reset.hardware.droid.time.sleep", wait)):
+            end = robot.follow_trajectory({"time_s": [0.0, 0.02, 0.04], "joint_positions_rad": joint_path},
+                                          timeout_s=5.0)
+        self.assertEqual(sent, [joint_path[1], joint_path[1], joint_path[2]])
+        self.assertTrue(np.all(np.diff(send_times) >= DROID_SETPOINT_PERIOD_S - 1e-10))
+        np.testing.assert_array_equal(end.joints, joint_path[-1])
+
     def test_slow_tracking_can_continue_when_error_is_decreasing(self):
-        joint_path = [[value] * 7 for value in (0.0, 0.080, 0.100)]
+        joint_path = [[value] * 7 for value in (0.0, 0.100, 0.120)]
         robot = DroidRobot(client=Mock())
         clock = [0.0]
         command_times = []
@@ -88,9 +121,9 @@ class TimedResetTests(unittest.TestCase):
             if not command_times:
                 position = 0.0
             elif len(command_times) == 1:
-                position = min(0.080, max(0.0, clock[0] - command_times[0] - 0.8) * 0.02)
+                position = min(0.100, max(0.0, clock[0] - command_times[0] - 0.8) * 0.02)
             else:
-                position = 0.100
+                position = 0.120
             return SimpleNamespace(joints=np.full(7, position), joint_velocities=np.zeros(7),
                                    command_successful=True)
 
